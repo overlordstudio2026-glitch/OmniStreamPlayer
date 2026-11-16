@@ -133,7 +133,7 @@ fun GDriveScreen(
                         if (isAddFormExpanded) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "支援免登入自動抓取音訊，可指定收納至特定播放清單，分門別類不混雜！",
+                                text = "支援免登入自動遞迴掃描母資料夾與所有子資料夾內的音訊與字幕，並自動歸入母資料夾專屬清單！",
                                 color = TextSecondary,
                                 fontSize = 12.sp
                             )

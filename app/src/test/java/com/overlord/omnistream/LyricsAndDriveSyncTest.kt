@@ -4,8 +4,10 @@ import com.overlord.omnistream.core.model.PlaylistItem
 import com.overlord.omnistream.data.gdrive.GoogleDriveService
 import com.overlord.omnistream.data.lyrics.LyricsManager
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.charset.Charset
@@ -256,5 +258,123 @@ class LyricsAndDriveSyncTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun testRecursiveSubfolderScanMergesIntoParentFolderPlaylist() = runBlocking {
+        val server = MockWebServer()
+        val rootId = "root_folder_12345678901234567890"
+        val subAId = "sub_folder_A_123456789012345678"
+        val subBId = "sub_folder_B_123456789012345678"
+        val nestedCId = "nested_folder_C_123456789012345"
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val q = request.requestUrl?.queryParameter("q").orEmpty()
+                return when {
+                    q.contains(rootId) -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "files": [
+                            {"id": "$subAId", "name": "Album_CD1", "mimeType": "application/vnd.google-apps.folder"},
+                            {"id": "$subBId", "name": "Album_CD2", "mimeType": "application/vnd.google-apps.folder"}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    q.contains(subAId) -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "files": [
+                            {"id": "track_a1_123456789012345678901", "name": "01_Alpha.mp3", "mimeType": "audio/mpeg"},
+                            {"id": "lyric_a1_123456789012345678901", "name": "01_Alpha.lrc", "mimeType": "application/octet-stream"},
+                            {"id": "$nestedCId", "name": "Bonus", "mimeType": "application/vnd.google-apps.folder"}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    q.contains(subBId) -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "files": [
+                            {"id": "track_b1_123456789012345678901", "name": "02_Beta.m4a", "mimeType": "audio/mp4"},
+                            {"id": "lyric_b1_123456789012345678901", "name": "02_Beta.srt", "mimeType": "application/x-subrip"}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    q.contains(nestedCId) -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "files": [
+                            {"id": "track_c1_123456789012345678901", "name": "03_Gamma_Bonus.mp3", "mimeType": "audio/mpeg"}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val service = GoogleDriveService()
+            service.baseDriveApiUrl = server.url("/drive/v3/files").toString()
+            service.basePublicFolderUrl = server.url("/drive/folders").toString()
+
+            val items = service.fetchFolderAudioFiles(rootId, "霸王色母資料夾")
+
+            assertEquals(3, items.size)
+            assertEquals("01_Alpha", items[0].title)
+            assertEquals("02_Beta", items[1].title)
+            assertEquals("03_Gamma_Bonus", items[2].title)
+
+            // 皆歸屬於母資料夾 rootId，且 artist 帶有母資料夾名稱
+            assertTrue(items.all { it.driveFolderId == rootId })
+            assertTrue(items.all { it.artist.contains("霸王色母資料夾") })
+
+            // 子資料夾內的對應字幕亦須精準配對
+            assertEquals("https://drive.google.com/uc?export=download&id=lyric_a1_123456789012345678901", items[0].lyricsUri)
+            assertEquals("https://drive.google.com/uc?export=download&id=lyric_b1_123456789012345678901", items[1].lyricsUri)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun testPublicHtmlSubfolderDiscoveryInIvdAndDom() {
+        val service = GoogleDriveService()
+
+        // 1. IVD JSON 僅含子資料夾、無根層音訊時，不可遺漏 subfolders
+        val innerJson = """[["sub_ivd_folder_123456789012345",["root_parent_12345678901234567"],"CD1_子資料夾","application/vnd.google-apps.folder",0]]"""
+        val escaped = innerJson.replace("\"", "\\x22").replace("[", "\\x5b").replace("]", "\\x5d")
+        val ivdHtml = "<html><script>window['_DRIVE_ivd'] = '$escaped';</script></html>"
+
+        val ivdAudio = mutableListOf<PlaylistItem>()
+        val ivdLyrics = mutableListOf<GoogleDriveService.Companion.SidecarFile>()
+        val ivdImages = mutableListOf<GoogleDriveService.Companion.SidecarFile>()
+        val ivdSubfolders = mutableListOf<GoogleDriveService.Companion.SubfolderEntry>()
+        service.parsePublicHtmlFolder(ivdHtml, "root_parent_12345678901234567", "Parent", ivdAudio, ivdLyrics, ivdImages, ivdSubfolders)
+
+        assertTrue(ivdAudio.isEmpty())
+        assertEquals(1, ivdSubfolders.size)
+        assertEquals("sub_ivd_folder_123456789012345", ivdSubfolders[0].id)
+        assertEquals("CD1_子資料夾", ivdSubfolders[0].name)
+
+        // 2. DOM 備援掃描資料夾節點 ("Google 雲端硬碟資料夾")
+        val domHtml = """
+            <div data-id="sub_dom_folder_123456789012345" class="card">
+                <div class="inner"><span data-tooltip="CD2_實況錄音 Google 雲端硬碟資料夾"></span></div>
+            </div>
+        """.trimIndent()
+        val domAudio = mutableListOf<PlaylistItem>()
+        val domLyrics = mutableListOf<GoogleDriveService.Companion.SidecarFile>()
+        val domImages = mutableListOf<GoogleDriveService.Companion.SidecarFile>()
+        val domSubfolders = mutableListOf<GoogleDriveService.Companion.SubfolderEntry>()
+        service.parsePublicHtmlFolder(domHtml, "root_parent_12345678901234567", "Parent", domAudio, domLyrics, domImages, domSubfolders)
+
+        assertEquals(1, domSubfolders.size)
+        assertEquals("sub_dom_folder_123456789012345", domSubfolders[0].id)
+        assertEquals("CD2_實況錄音", domSubfolders[0].name)
     }
 }

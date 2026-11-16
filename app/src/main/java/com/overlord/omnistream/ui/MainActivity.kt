@@ -400,11 +400,19 @@ class MainActivity : ComponentActivity() {
                                         // 計算目標 PlaylistGroupId
                                         val targetGid = when (targetOption) {
                                             "__AUTO__" -> {
-                                                val newGid = "grp_" + UUID.randomUUID().toString().take(8)
-                                                repo.createPlaylistGroup(newGid, finalName)
-                                                currentGroupId = newGid
-                                                prefs.edit().putString("last_group_id", newGid).apply()
-                                                newGid
+                                                val matchedGroup = repo.groupDao.getAll().firstOrNull {
+                                                    it.name.equals(finalName, ignoreCase = true)
+                                                }
+                                                val resolvedGid = if (matchedGroup != null) {
+                                                    matchedGroup.id
+                                                } else {
+                                                    val newGid = "grp_" + UUID.randomUUID().toString().take(8)
+                                                    repo.createPlaylistGroup(newGid, finalName)
+                                                    newGid
+                                                }
+                                                currentGroupId = resolvedGid
+                                                prefs.edit().putString("last_group_id", resolvedGid).apply()
+                                                resolvedGid
                                             }
                                             "__CUSTOM__" -> {
                                                 val newGid = "grp_" + UUID.randomUUID().toString().take(8)

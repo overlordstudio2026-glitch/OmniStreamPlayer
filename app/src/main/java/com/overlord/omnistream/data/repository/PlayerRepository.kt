@@ -111,6 +111,9 @@ class PlayerRepository(
         folderId: String,
         folderName: String
     ): SyncFolderResult = withContext(Dispatchers.IO) {
+        if (groupId != "default" && groupDao.getAll().none { it.id == groupId }) {
+            groupDao.insert(PlaylistGroupEntity(id = groupId, name = folderName.ifBlank { "雲端資料夾" }))
+        }
         val remoteFiles = gdriveService.fetchFolderAudioFiles(folderId, folderName)
         if (remoteFiles.isEmpty()) return@withContext SyncFolderResult(0, 0)
 

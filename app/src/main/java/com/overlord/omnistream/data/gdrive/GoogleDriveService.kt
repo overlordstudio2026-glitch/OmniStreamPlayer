@@ -18,6 +18,8 @@ import java.util.regex.Pattern
 class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
 
     var currentAccessToken: String? = null
+    internal var baseDriveApiUrl: String = "https://www.googleapis.com/drive/v3/files"
+    internal var basePublicFolderUrl: String = "https://drive.google.com/drive/folders"
 
     companion object {
         internal const val PUBLIC_DRIVE_API_KEY = "AIzaSyAWGrfCCr7albM3lmCc937gx4uIphbpeKQ"
@@ -26,6 +28,17 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         internal val LYRIC_EXTENSIONS = listOf(".lrc", ".srt", ".vtt", ".ass", ".ssa", ".txt")
         internal val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp")
         private const val GDOC_MIME = "application/vnd.google-apps.document"
+        internal const val FOLDER_MIME = "application/vnd.google-apps.folder"
+        private const val MAX_SUBFOLDER_DEPTH = 5
+        private const val MAX_TOTAL_FOLDERS = 60
+
+        /**
+         * 資料夾內偵測到的子資料夾項目
+         */
+        data class SubfolderEntry(
+            val id: String,
+            val name: String
+        )
 
         /**
          * 資料夾內輔助檔案 (歌詞、字幕、封面圖片)
@@ -94,7 +107,7 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                 val numPrefix = Regex("^(\\d{1,3})[_\\s-]").find(rawBase)?.groupValues?.get(1)
 
                 var matchedLyricUri = item.lyricsUri
-                if (lyricFiles.isNotEmpty()) {
+                if (matchedLyricUri.isNullOrBlank() && lyricFiles.isNotEmpty()) {
                     val bestLyric = lyricFiles.maxByOrNull { cand ->
                         val candBase = stripKnownExtension(cand.name)
                         val candCore = normalizeCoreKey(candBase)
@@ -269,22 +282,89 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         return@withContext null
     }
 
+    private data class SingleFolderScanResult(
+        val audioItems: MutableList<PlaylistItem>,
+        val lyricFiles: MutableList<SidecarFile>,
+        val imageFiles: MutableList<SidecarFile>,
+        val subfolders: List<SubfolderEntry>
+    )
+
     /**
-     * 抓取 Google Drive 指定資料夾內音訊檔案與對應字幕/歌詞/封面（支援 Drive v3 API 與免登入公開網頁雙軌備援）
+     * 遞迴抓取 Google Drive 母資料夾與所有子資料夾內的音訊檔案及對應字幕/歌詞/封面
+     * （支援 Drive v3 API 與免登入公開網頁雙軌備援）
      */
     suspend fun fetchFolderAudioFiles(
         folderIdOrUrl: String,
         folderName: String
     ): List<PlaylistItem> = withContext(Dispatchers.IO) {
-        val folderId = extractFolderId(folderIdOrUrl)
+        val rootFolderId = extractFolderId(folderIdOrUrl)
         val token = currentAccessToken
 
-        // 1. 優先使用 Drive v3 API（支援分頁循環與 pageSize=1000）
-        val apiFiles = fetchViaDriveV3Api(folderId, folderName, token)
-        if (apiFiles.isNotEmpty()) return@withContext apiFiles
+        val queue = ArrayDeque<Pair<SubfolderEntry, Int>>()
+        queue.add(SubfolderEntry(rootFolderId, folderName) to 0)
+        val visitedFolderIds = mutableSetOf<String>()
+        val seenAudioIds = mutableSetOf<String>()
 
-        // 2. 備用方案：免登入公開資料夾網頁解析器
-        return@withContext fetchPublicFolderAudioFiles(folderId, folderName)
+        val allAudioItems = mutableListOf<PlaylistItem>()
+        val allLyricFiles = mutableListOf<SidecarFile>()
+        val allSpecificImages = mutableListOf<SidecarFile>()
+
+        while (queue.isNotEmpty() && visitedFolderIds.size < MAX_TOTAL_FOLDERS) {
+            val (current, depth) = queue.removeFirst()
+            if (!visitedFolderIds.add(current.id)) continue
+
+            val artistLabel = when {
+                depth == 0 || current.name.isBlank() || current.name == folderName -> folderName
+                folderName.isNotBlank() -> "$folderName / ${current.name}"
+                else -> current.name
+            }
+
+            val scan = scanSingleFolder(current.id, artistLabel, token)
+            for (item in scan.audioItems) {
+                if (seenAudioIds.add(item.id)) {
+                    // 統一歸屬到母資料夾 rootFolderId，以便母資料夾專屬清單完整追蹤所有子層曲目
+                    allAudioItems.add(item.copy(driveFolderId = rootFolderId))
+                }
+            }
+            allLyricFiles.addAll(scan.lyricFiles)
+            for (img in scan.imageFiles) {
+                val base = stripKnownExtension(img.name).lowercase()
+                if (base != "cover" && base != "folder" && base != "artwork") {
+                    allSpecificImages.add(img)
+                }
+            }
+
+            if (depth < MAX_SUBFOLDER_DEPTH) {
+                for (sub in scan.subfolders) {
+                    if (sub.id !in visitedFolderIds) {
+                        queue.add(sub to (depth + 1))
+                    }
+                }
+            }
+        }
+
+        // 若音訊與字幕分置於不同子資料夾，進行跨子資料夾安全補漏配對（不會覆寫已命中的同資料夾字幕）
+        attachMatchingSidecars(allAudioItems, allLyricFiles, allSpecificImages)
+        allAudioItems.sortWith { a, b -> naturalCompare(a.title, b.title) }
+        return@withContext allAudioItems
+    }
+
+    private fun scanSingleFolder(
+        folderId: String,
+        artistLabel: String,
+        token: String?
+    ): SingleFolderScanResult {
+        val apiScan = fetchSingleViaDriveV3Api(folderId, artistLabel, token)
+        if (apiScan.audioItems.isNotEmpty() || apiScan.lyricFiles.isNotEmpty() ||
+            apiScan.imageFiles.isNotEmpty() || apiScan.subfolders.isNotEmpty()
+        ) {
+            attachMatchingSidecars(apiScan.audioItems, apiScan.lyricFiles, apiScan.imageFiles)
+            return apiScan
+        }
+
+        val htmlScan = fetchSinglePublicFolder(folderId, artistLabel)
+        attachMatchingSidecars(htmlScan.audioItems, htmlScan.lyricFiles, htmlScan.imageFiles)
+        return htmlScan
     }
 
     internal fun parseDriveV3ResponseJson(
@@ -294,7 +374,8 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         token: String?,
         result: MutableList<PlaylistItem>,
         lyricFiles: MutableList<SidecarFile>,
-        imageFiles: MutableList<SidecarFile>
+        imageFiles: MutableList<SidecarFile>,
+        subfolders: MutableList<SubfolderEntry> = mutableListOf()
     ): String? {
         val json = JSONObject(body)
         val files = json.optJSONArray("files") ?: return null
@@ -309,6 +390,11 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                 AUDIO_EXTENSIONS.any { name.endsWith(it, ignoreCase = true) }
 
             when {
+                mimeType == FOLDER_MIME && id != folderId -> {
+                    if (subfolders.none { it.id == id }) {
+                        subfolders.add(SubfolderEntry(id, name))
+                    }
+                }
                 isAudio -> {
                     val mediaUri = if (token != null) {
                         "https://www.googleapis.com/drive/v3/files/$id?alt=media"
@@ -337,20 +423,21 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         return json.optString("nextPageToken").takeIf { it.isNotBlank() }
     }
 
-    private fun fetchViaDriveV3Api(
+    private fun fetchSingleViaDriveV3Api(
         folderId: String,
         folderName: String,
         token: String?,
         apiKey: String = PUBLIC_DRIVE_API_KEY
-    ): List<PlaylistItem> {
+    ): SingleFolderScanResult {
         val result = mutableListOf<PlaylistItem>()
         val lyricFiles = mutableListOf<SidecarFile>()
         val imageFiles = mutableListOf<SidecarFile>()
+        val subfolders = mutableListOf<SubfolderEntry>()
         var pageToken: String? = null
         val query = "'$folderId' in parents and trashed = false"
 
         do {
-            val httpUrlBuilder = "https://www.googleapis.com/drive/v3/files".toHttpUrlOrNull()?.newBuilder()
+            val httpUrlBuilder = baseDriveApiUrl.toHttpUrlOrNull()?.newBuilder()
                 ?: break
             httpUrlBuilder.addQueryParameter("q", query)
             httpUrlBuilder.addQueryParameter("pageSize", "1000")
@@ -375,7 +462,7 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                 if (!response.isSuccessful) {
                     break
                 }
-                pageToken = parseDriveV3ResponseJson(body, folderId, folderName, token, result, lyricFiles, imageFiles)
+                pageToken = parseDriveV3ResponseJson(body, folderId, folderName, token, result, lyricFiles, imageFiles, subfolders)
             } catch (e: Exception) {
                 e.printStackTrace()
                 break
@@ -383,21 +470,31 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         } while (pageToken != null)
 
         result.sortWith { a, b -> naturalCompare(a.title, b.title) }
-        attachMatchingSidecars(result, lyricFiles, imageFiles)
-        return result
+        return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders)
     }
 
     /**
-     * 免登入公開資料夾爬取：解析 Google Drive 資料夾網頁並提取檔案清單
+     * 免登入公開資料夾爬取：解析 Google Drive 資料夾網頁並提取檔案與子資料夾清單
      */
     suspend fun fetchPublicFolderAudioFiles(
         folderId: String,
         folderName: String
     ): List<PlaylistItem> = withContext(Dispatchers.IO) {
+        val scan = fetchSinglePublicFolder(folderId, folderName)
+        attachMatchingSidecars(scan.audioItems, scan.lyricFiles, scan.imageFiles)
+        return@withContext scan.audioItems
+    }
+
+    private fun fetchSinglePublicFolder(
+        folderId: String,
+        folderName: String
+    ): SingleFolderScanResult {
         val result = mutableListOf<PlaylistItem>()
         val lyricFiles = mutableListOf<SidecarFile>()
         val imageFiles = mutableListOf<SidecarFile>()
-        val url = "https://drive.google.com/drive/folders/$folderId"
+        val subfolders = mutableListOf<SubfolderEntry>()
+        val cleanBase = basePublicFolderUrl.trimEnd('/')
+        val url = "$cleanBase/$folderId"
 
         val request = Request.Builder()
             .url(url)
@@ -406,15 +503,14 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
 
         try {
             val response = client.newCall(request).execute()
-            val html = response.body?.string() ?: return@withContext emptyList()
-            parsePublicHtmlFolder(html, folderId, folderName, result, lyricFiles, imageFiles)
+            val html = response.body?.string() ?: return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders)
+            parsePublicHtmlFolder(html, folderId, folderName, result, lyricFiles, imageFiles, subfolders)
         } catch (e: Exception) {
             e.printStackTrace()
         }
 
         result.sortWith { a, b -> naturalCompare(a.title, b.title) }
-        attachMatchingSidecars(result, lyricFiles, imageFiles)
-        return@withContext result
+        return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders)
     }
 
     internal fun parsePublicHtmlFolder(
@@ -423,9 +519,10 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         folderName: String,
         result: MutableList<PlaylistItem>,
         lyricFiles: MutableList<SidecarFile>,
-        imageFiles: MutableList<SidecarFile>
+        imageFiles: MutableList<SidecarFile>,
+        subfolders: MutableList<SubfolderEntry> = mutableListOf()
     ) {
-        // 1. 優先由 window['_DRIVE_ivd'] 提取完整結構化檔案列表
+        // 1. 優先由 window['_DRIVE_ivd'] 提取完整結構化檔案列表（含子資料夾）
         val ivdPattern = Pattern.compile("""window\['_DRIVE_ivd'\]\s*=\s*'([^']+)'""")
         val ivdMatcher = ivdPattern.matcher(html)
         if (ivdMatcher.find()) {
@@ -433,8 +530,8 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
             val decoded = unescapeJsString(rawEscaped)
             try {
                 val root = JSONArray(decoded)
-                extractFilesFromJson(root, folderId, folderName, result, lyricFiles, imageFiles)
-                if (result.isNotEmpty()) {
+                extractFilesFromJson(root, folderId, folderName, result, lyricFiles, imageFiles, subfolders)
+                if (result.isNotEmpty() || subfolders.isNotEmpty() || lyricFiles.isNotEmpty()) {
                     return
                 }
             } catch (e: Exception) {
@@ -442,9 +539,10 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
             }
         }
 
-        // 2. DOM 備援掃描（允許屬性間跨標籤與類型標籤後綴如 " Audio", " Text", " 文字"）
+        // 2. DOM 備援掃描（允許屬性間跨標籤與類型標籤後綴如 " Audio", " Text", " 文字", " Google 雲端硬碟資料夾"）
         val idPattern = Pattern.compile("""data-id="([a-zA-Z0-9_-]{25,})"""")
         val namePattern = Pattern.compile("""(?:data-tooltip|aria-label)="([^"]+)"""")
+        val folderSuffixRegex = Regex("""\s+(Google\s*雲端硬碟資料夾|Google\s*Drive\s*Folder|資料夾|Folder)\s*$""", RegexOption.IGNORE_CASE)
         val idMatcher = idPattern.matcher(html)
         val seenIds = mutableSetOf<String>()
 
@@ -457,6 +555,13 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
             val nameMatcher = namePattern.matcher(snippet)
             while (nameMatcher.find()) {
                 val rawTooltip = nameMatcher.group(1)?.trim() ?: continue
+                if (folderSuffixRegex.containsMatchIn(rawTooltip)) {
+                    val subName = rawTooltip.replace(folderSuffixRegex, "").trim()
+                    if (subName.isNotBlank() && subfolders.none { it.id == fileId }) {
+                        subfolders.add(SubfolderEntry(fileId, subName))
+                    }
+                    break
+                }
                 // 移除 Google Drive DOM 附加的類型尾綴 (如 "foo.mp3 Audio", "bar.lrc 文字", "baz.srt Text")
                 val cleanedName = rawTooltip.replace(
                     Regex("""\s+(Audio|Video|Text|Document|Image|音訊|影片|文字|圖片|檔案)\s*$""", RegexOption.IGNORE_CASE),
@@ -498,7 +603,8 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         folderName: String,
         results: MutableList<PlaylistItem>,
         lyricFiles: MutableList<SidecarFile>,
-        imageFiles: MutableList<SidecarFile>
+        imageFiles: MutableList<SidecarFile>,
+        subfolders: MutableList<SubfolderEntry> = mutableListOf()
     ) {
         when (node) {
             is JSONArray -> {
@@ -512,6 +618,11 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                             AUDIO_EXTENSIONS.any { third.endsWith(it, ignoreCase = true) }
                         val dl = buildSidecarDownloadUrl(first, fourth, null)
                         when {
+                            fourth == FOLDER_MIME && first != folderId -> {
+                                if (subfolders.none { it.id == first }) {
+                                    subfolders.add(SubfolderEntry(first, third))
+                                }
+                            }
                             isAudio -> {
                                 results.add(
                                     PlaylistItem(
@@ -534,13 +645,13 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                     }
                 }
                 for (i in 0 until node.length()) {
-                    extractFilesFromJson(node.opt(i), folderId, folderName, results, lyricFiles, imageFiles)
+                    extractFilesFromJson(node.opt(i), folderId, folderName, results, lyricFiles, imageFiles, subfolders)
                 }
             }
             is JSONObject -> {
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    extractFilesFromJson(node.opt(keys.next()), folderId, folderName, results, lyricFiles, imageFiles)
+                    extractFilesFromJson(node.opt(keys.next()), folderId, folderName, results, lyricFiles, imageFiles, subfolders)
                 }
             }
         }
