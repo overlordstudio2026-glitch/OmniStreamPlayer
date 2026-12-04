@@ -1,8 +1,12 @@
 package com.overlord.omnistream
 
+import com.overlord.omnistream.core.cache.MediaCacheManager
+import com.overlord.omnistream.core.model.MediaSourceType
 import com.overlord.omnistream.core.model.PlaylistItem
 import com.overlord.omnistream.data.gdrive.GoogleDriveService
+import com.overlord.omnistream.data.local.entity.PlaylistItemEntity
 import com.overlord.omnistream.data.lyrics.LyricsManager
+import com.overlord.omnistream.data.repository.PlayerRepository
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -376,5 +380,198 @@ class LyricsAndDriveSyncTest {
         assertEquals(1, domSubfolders.size)
         assertEquals("sub_dom_folder_123456789012345", domSubfolders[0].id)
         assertEquals("CD2_實況錄音", domSubfolders[0].name)
+    }
+
+    @Test
+    fun testReconcileFolderSyncRemovesStaleFilesAndPreservesOtherSources() {
+        val folderA = "folder_A_12345678901234567890"
+        val folderB = "folder_B_12345678901234567890"
+        val groupId = "grp_music"
+
+        val existing = listOf(
+            // 舊版已從雲端資料夾 A 刪除的檔案 -> 必須被移除
+            PlaylistItemEntity(
+                id = "gdrive_old_track_111111111111111",
+                title = "01_舊歌_v1",
+                artist = "霸王色音樂",
+                durationMs = 0L,
+                mediaUri = "https://drive.google.com/uc?export=download&id=old_track_111111111111111",
+                sourceType = MediaSourceType.GDRIVE.name,
+                artworkUri = "https://drive.google.com/uc?export=download&id=old_art_111111111111111",
+                lyricsUri = null,
+                driveFolderId = folderA,
+                ytChannelId = null,
+                sortOrder = 1,
+                addedTime = 100L,
+                playlistGroupId = groupId
+            ),
+            // 留存於資料夾 A 但已更名與更新歌詞的檔案 -> 必須就地更新標題與歌詞
+            PlaylistItemEntity(
+                id = "gdrive_keep_track_22222222222222",
+                title = "02_舊標題",
+                artist = "霸王色音樂",
+                durationMs = 0L,
+                mediaUri = "https://drive.google.com/uc?export=download&id=keep_track_22222222222222",
+                sourceType = MediaSourceType.GDRIVE.name,
+                artworkUri = null,
+                lyricsUri = null,
+                driveFolderId = folderA,
+                ytChannelId = null,
+                sortOrder = 2,
+                addedTime = 100L,
+                playlistGroupId = groupId
+            ),
+            // 同群組中的 YouTube 曲目 -> 絕不可被誤刪
+            PlaylistItemEntity(
+                id = "yt_abcdef12345",
+                title = "YouTube 留存曲",
+                artist = "YT",
+                durationMs = 0L,
+                mediaUri = "https://youtube.com/watch?v=abcdef12345",
+                sourceType = MediaSourceType.YOUTUBE.name,
+                artworkUri = null,
+                lyricsUri = null,
+                driveFolderId = null,
+                ytChannelId = "ch_1",
+                sortOrder = 3,
+                addedTime = 100L,
+                playlistGroupId = groupId
+            ),
+            // 同群組中屬於另一個已訂閱雲端資料夾 B 的曲目 -> 絕不可被資料夾 A 的同步誤刪
+            PlaylistItemEntity(
+                id = "gdrive_other_folder_333333333333",
+                title = "資料夾B的歌",
+                artist = "資料夾B",
+                durationMs = 0L,
+                mediaUri = "https://drive.google.com/uc?export=download&id=other_folder_333333333333",
+                sourceType = MediaSourceType.GDRIVE.name,
+                artworkUri = null,
+                lyricsUri = null,
+                driveFolderId = folderB,
+                ytChannelId = null,
+                sortOrder = 4,
+                addedTime = 100L,
+                playlistGroupId = groupId
+            )
+        )
+
+        val remoteFiles = listOf(
+            PlaylistItem(
+                id = "gdrive_keep_track_22222222222222",
+                title = "02_新版標題",
+                artist = "霸王色音樂",
+                mediaUri = "https://drive.google.com/uc?export=download&id=keep_track_22222222222222",
+                sourceType = MediaSourceType.GDRIVE,
+                lyricsUri = "https://drive.google.com/uc?export=download&id=new_lrc_222222222222222",
+                driveFolderId = folderA
+            ),
+            PlaylistItem(
+                id = "gdrive_new_track_444444444444444",
+                title = "01_新歌_v2",
+                artist = "霸王色音樂",
+                mediaUri = "https://drive.google.com/uc?export=download&id=new_track_444444444444444",
+                sourceType = MediaSourceType.GDRIVE,
+                driveFolderId = folderA
+            )
+        )
+
+        val plan = PlayerRepository.reconcileFolderSync(
+            groupId = groupId,
+            folderId = folderA,
+            remoteFiles = remoteFiles,
+            isAuthoritative = true,
+            allExistingEntities = existing,
+            otherSubscribedFolderIds = setOf(folderB)
+        )
+
+        assertEquals(1, plan.removedCount)
+        assertEquals(listOf("gdrive_old_track_111111111111111"), plan.removedEntities.map { it.id })
+        assertEquals(1, plan.addedCount)
+        assertEquals(1, plan.metadataUpdatedCount)
+
+        val finalIds = plan.reorderedTargetGroupEntities.map { it.id }.toSet()
+        assertFalse(finalIds.contains("gdrive_old_track_111111111111111"))
+        assertTrue(finalIds.contains("gdrive_new_track_444444444444444"))
+        assertTrue(finalIds.contains("gdrive_keep_track_22222222222222"))
+        assertTrue(finalIds.contains("yt_abcdef12345"))
+        assertTrue(finalIds.contains("gdrive_other_folder_333333333333"))
+
+        val updatedKeep = plan.reorderedTargetGroupEntities.first { it.id == "gdrive_keep_track_22222222222222" }
+        assertEquals("02_新版標題", updatedKeep.title)
+        assertEquals("https://drive.google.com/uc?export=download&id=new_lrc_222222222222222", updatedKeep.lyricsUri)
+    }
+
+    @Test
+    fun testReconcileFolderSyncDoesNotDeleteWhenFetchNotAuthoritative() {
+        val folderA = "folder_A_12345678901234567890"
+        val existing = listOf(
+            PlaylistItemEntity(
+                id = "gdrive_keep_track_22222222222222",
+                title = "01_現有曲目",
+                artist = "霸王色",
+                durationMs = 0L,
+                mediaUri = "https://drive.google.com/uc?export=download&id=keep_track_22222222222222",
+                sourceType = MediaSourceType.GDRIVE.name,
+                artworkUri = null,
+                lyricsUri = null,
+                driveFolderId = folderA,
+                ytChannelId = null,
+                sortOrder = 1,
+                addedTime = 100L,
+                playlistGroupId = "grp_music"
+            )
+        )
+
+        // 模擬網路中斷或子資料夾讀取失敗（isAuthoritative = false）時，絕不可誤刪現有清單
+        val plan = PlayerRepository.reconcileFolderSync(
+            groupId = "grp_music",
+            folderId = folderA,
+            remoteFiles = emptyList(),
+            isAuthoritative = false,
+            allExistingEntities = existing,
+            otherSubscribedFolderIds = emptySet()
+        )
+
+        assertEquals(0, plan.removedCount)
+        assertEquals(1, plan.reorderedTargetGroupEntities.size)
+    }
+
+    @Test
+    fun testFetchFolderAudioFilesWithStatusAuthoritativeFlags() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val service = GoogleDriveService()
+            service.baseDriveApiUrl = server.url("/drive/v3/files").toString()
+            service.basePublicFolderUrl = server.url("/drive/folders").toString()
+
+            // 1. 合法空資料夾 JSON -> isAuthoritative 應為 true
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"files": []}"""))
+            val emptyOk = service.fetchFolderAudioFilesWithStatus("folder_empty_12345678901234567", "Empty")
+            assertTrue(emptyOk.isAuthoritative)
+            assertTrue(emptyOk.items.isEmpty())
+
+            // 2. Drive API 500 + 公開網頁 500 -> isAuthoritative 必須為 false（防誤刪保護）
+            server.enqueue(MockResponse().setResponseCode(500).setBody("Internal Error"))
+            server.enqueue(MockResponse().setResponseCode(500).setBody("Internal Error"))
+            val failed = service.fetchFolderAudioFilesWithStatus("folder_fail_123456789012345678", "Fail")
+            assertFalse(failed.isAuthoritative)
+            assertTrue(failed.items.isEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun testMediaCacheManagerKeyMatchingForGDriveEviction() {
+        val fileId = "1aBcDeFgHiJkLmNoPqRsTuVwXyZ123"
+        val mediaId = "gdrive_$fileId"
+        val ucUri = "https://drive.google.com/uc?export=download&id=$fileId"
+        val v3Uri = "https://www.googleapis.com/drive/v3/files/$fileId?alt=media"
+        val otherUri = "https://drive.google.com/uc?export=download&id=9zYxWvUtSrQpOnMlKjIhGfEdCbA999"
+
+        assertTrue(MediaCacheManager.matchesCacheKey(ucUri, ucUri, mediaId))
+        assertTrue(MediaCacheManager.matchesCacheKey(v3Uri, ucUri, mediaId))
+        assertFalse(MediaCacheManager.matchesCacheKey(otherUri, ucUri, mediaId))
     }
 }

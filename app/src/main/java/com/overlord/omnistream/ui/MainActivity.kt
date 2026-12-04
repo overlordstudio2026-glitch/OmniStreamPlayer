@@ -343,6 +343,7 @@ class MainActivity : ComponentActivity() {
                                         isSyncingGDrive = true
                                         var totalNew = 0
                                         var totalMetaUpdated = 0
+                                        var totalRemoved = 0
                                         val subs = app.database.subscriptionDao().getAll().filter { it.type == "GDRIVE" }
                                         if (subs.isEmpty()) {
                                             isSyncingGDrive = false
@@ -357,18 +358,19 @@ class MainActivity : ComponentActivity() {
                                             val res = repo.syncAndMergeFolderItemsDetailed(targetGid, sub.id, sub.name)
                                             totalNew += res.addedCount
                                             totalMetaUpdated += res.metadataUpdatedCount
+                                            totalRemoved += res.removedCount
                                         }
                                         isSyncingGDrive = false
                                         withContext(Dispatchers.Main) {
-                                            val msg = when {
-                                                totalNew > 0 && totalMetaUpdated > 0 ->
-                                                    "雲端同步完成！新增 $totalNew 首曲目並更新 $totalMetaUpdated 首歌詞/封面"
-                                                totalNew > 0 ->
-                                                    "雲端同步完成！新增 $totalNew 首檔案並分類存入對應清單"
-                                                totalMetaUpdated > 0 ->
-                                                    "✨ 已為 $totalMetaUpdated 首現有曲目綁定雲端歌詞或封面！"
-                                                else ->
-                                                    "已是最新狀態，無新增雲端檔案"
+                                            val parts = buildList {
+                                                if (totalNew > 0) add("新增 $totalNew 首")
+                                                if (totalRemoved > 0) add("移除 $totalRemoved 首舊檔")
+                                                if (totalMetaUpdated > 0) add("更新 $totalMetaUpdated 首資訊/字幕")
+                                            }
+                                            val msg = if (parts.isNotEmpty()) {
+                                                "雲端同步完成（${parts.joinToString("、")}），已清除舊檔快取！"
+                                            } else {
+                                                "雲端同步完成！清單已是最新狀態，並已刷新快取"
                                             }
                                             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                                         }
@@ -483,17 +485,16 @@ class MainActivity : ComponentActivity() {
                                                 Toast.makeText(this@MainActivity, "正在同步「${sub.name}」...", Toast.LENGTH_SHORT).show()
                                             }
                                             val res = repo.syncAndMergeFolderItemsDetailed(targetGid, sub.id, sub.name)
-                                            val groupName = repo.groupDao.getAll().find { it.id == targetGid }?.name ?: "指定清單"
                                             withContext(Dispatchers.Main) {
-                                                val msg = when {
-                                                    res.addedCount > 0 && res.metadataUpdatedCount > 0 ->
-                                                        "「${sub.name}」同步完成！新增 ${res.addedCount} 首並綁定 ${res.metadataUpdatedCount} 首歌詞/封面"
-                                                    res.addedCount > 0 ->
-                                                        "「${sub.name}」同步完成！新增 ${res.addedCount} 首至「$groupName」"
-                                                    res.metadataUpdatedCount > 0 ->
-                                                        "✨ 已為「${sub.name}」的 ${res.metadataUpdatedCount} 首現有曲目綁定雲端歌詞/封面！"
-                                                    else ->
-                                                        "「${sub.name}」已是最新狀態，無新增曲目"
+                                                val parts = buildList {
+                                                    if (res.addedCount > 0) add("新增 ${res.addedCount} 首")
+                                                    if (res.removedCount > 0) add("移除 ${res.removedCount} 首舊檔")
+                                                    if (res.metadataUpdatedCount > 0) add("更新 ${res.metadataUpdatedCount} 首資訊/字幕")
+                                                }
+                                                val msg = if (parts.isNotEmpty()) {
+                                                    "「${sub.name}」同步完成（${parts.joinToString("、")}），已清除舊快取！"
+                                                } else {
+                                                    "「${sub.name}」已是最新狀態，已刷新快取"
                                                 }
                                                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                                             }
@@ -505,24 +506,26 @@ class MainActivity : ComponentActivity() {
                                         isSyncingGDrive = true
                                         var totalNew = 0
                                         var totalMetaUpdated = 0
+                                        var totalRemoved = 0
                                         val subs = app.database.subscriptionDao().getAll().filter { it.type == "GDRIVE" }
                                         for (sub in subs) {
                                             val targetGid = sub.targetPlaylistGroupId.ifBlank { "default" }
                                             val res = repo.syncAndMergeFolderItemsDetailed(targetGid, sub.id, sub.name)
                                             totalNew += res.addedCount
                                             totalMetaUpdated += res.metadataUpdatedCount
+                                            totalRemoved += res.removedCount
                                         }
                                         isSyncingGDrive = false
                                         withContext(Dispatchers.Main) {
-                                            val msg = when {
-                                                totalNew > 0 && totalMetaUpdated > 0 ->
-                                                    "雲端同步完成！新增 $totalNew 首曲目並綁定 $totalMetaUpdated 首歌詞/封面"
-                                                totalNew > 0 ->
-                                                    "雲端同步完成！新增 $totalNew 首檔案並分類存入各清單"
-                                                totalMetaUpdated > 0 ->
-                                                    "✨ 已為 $totalMetaUpdated 首現有曲目綁定雲端歌詞或封面！"
-                                                else ->
-                                                    "已是最新狀態，無新增雲端檔案"
+                                            val parts = buildList {
+                                                if (totalNew > 0) add("新增 $totalNew 首")
+                                                if (totalRemoved > 0) add("移除 $totalRemoved 首舊檔")
+                                                if (totalMetaUpdated > 0) add("更新 $totalMetaUpdated 首資訊/字幕")
+                                            }
+                                            val msg = if (parts.isNotEmpty()) {
+                                                "雲端同步完成（${parts.joinToString("、")}），已清除舊檔快取！"
+                                            } else {
+                                                "雲端同步完成！清單已是最新狀態，並已刷新快取"
                                             }
                                             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                                         }

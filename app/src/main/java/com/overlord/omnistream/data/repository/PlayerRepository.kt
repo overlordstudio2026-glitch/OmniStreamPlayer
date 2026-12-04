@@ -3,6 +3,8 @@ package com.overlord.omnistream.data.repository
 import android.content.ContentUris
 import android.content.Context
 import android.provider.MediaStore
+import com.overlord.omnistream.core.cache.ImageCacheManager
+import com.overlord.omnistream.core.cache.MediaCacheManager
 import com.overlord.omnistream.core.model.MediaSourceType
 import com.overlord.omnistream.core.model.PlaylistItem
 import com.overlord.omnistream.data.gdrive.GoogleDriveService
@@ -62,8 +64,147 @@ class PlayerRepository(
 
     data class SyncFolderResult(
         val addedCount: Int,
-        val metadataUpdatedCount: Int
+        val metadataUpdatedCount: Int,
+        val removedCount: Int = 0
     )
+
+    internal data class FolderSyncPlan(
+        val reorderedTargetGroupEntities: List<PlaylistItemEntity>,
+        val crossGroupUpdates: List<PlaylistItemEntity>,
+        val removedEntities: List<PlaylistItemEntity>,
+        val addedCount: Int,
+        val metadataUpdatedCount: Int,
+        val removedCount: Int
+    )
+
+    companion object {
+        /**
+         * 純函式同步對帳邏輯：
+         * - 新增雲端新檔案、更新既有檔案標題/歸屬/字幕/封面
+         * - 當 isAuthoritative == true 時，清除屬於此雲端資料夾（或同群組中無其他訂閱認領的舊 GDrive 項目）
+         *   但已從雲端資料夾移除的舊檔案，絕不誤刪 YouTube、本機檔案或其他訂閱資料夾曲目。
+         */
+        internal fun reconcileFolderSync(
+            groupId: String,
+            folderId: String,
+            remoteFiles: List<PlaylistItem>,
+            isAuthoritative: Boolean,
+            allExistingEntities: List<PlaylistItemEntity>,
+            otherSubscribedFolderIds: Set<String>
+        ): FolderSyncPlan {
+            val remoteIdSet = remoteFiles.map { it.id }.toSet()
+            val removedEntities = mutableListOf<PlaylistItemEntity>()
+
+            if (isAuthoritative) {
+                for (entity in allExistingEntities) {
+                    if (entity.sourceType != MediaSourceType.GDRIVE.name) continue
+                    if (entity.id in remoteIdSet) continue
+
+                    val belongsToThisFolder = when {
+                        entity.driveFolderId == folderId -> true
+                        entity.playlistGroupId == groupId &&
+                            (entity.driveFolderId.isNullOrBlank() || entity.driveFolderId !in otherSubscribedFolderIds) -> true
+                        else -> false
+                    }
+                    if (belongsToThisFolder) {
+                        removedEntities.add(entity)
+                    }
+                }
+            }
+
+            val removedIdSet = removedEntities.map { it.id }.toSet()
+            val survivingEntities = allExistingEntities.filter { it.id !in removedIdSet }
+            val globalMap = survivingEntities.associateBy { it.id }
+
+            val targetGroupMap = survivingEntities
+                .filter { it.playlistGroupId == groupId }
+                .associateBy { it.id }
+                .toMutableMap()
+            val crossGroupUpdates = mutableListOf<PlaylistItemEntity>()
+
+            var newCount = 0
+            var metadataUpdatedCount = 0
+
+            for (file in remoteFiles) {
+                val existingInGroup = targetGroupMap[file.id]
+                val existingGlobal = globalMap[file.id]
+
+                when {
+                    existingInGroup != null -> {
+                        val updatedLyrics = if (isAuthoritative) file.lyricsUri else (file.lyricsUri ?: existingInGroup.lyricsUri)
+                        val updatedArt = if (isAuthoritative) file.artworkUri else (file.artworkUri ?: existingInGroup.artworkUri)
+                        val changed = existingInGroup.title != file.title ||
+                            existingInGroup.artist != file.artist ||
+                            existingInGroup.mediaUri != file.mediaUri ||
+                            existingInGroup.driveFolderId != folderId ||
+                            existingInGroup.lyricsUri != updatedLyrics ||
+                            existingInGroup.artworkUri != updatedArt
+                        if (changed) {
+                            targetGroupMap[file.id] = existingInGroup.copy(
+                                title = file.title,
+                                artist = file.artist,
+                                mediaUri = file.mediaUri,
+                                driveFolderId = folderId,
+                                lyricsUri = updatedLyrics,
+                                artworkUri = updatedArt
+                            )
+                            metadataUpdatedCount++
+                        }
+                    }
+                    existingGlobal != null -> {
+                        // 曲目已存在於使用者移入的其他清單：就地同步標題、歌詞、封面與資料夾標記，保留原歸屬群組
+                        val updatedLyrics = if (isAuthoritative) file.lyricsUri else (file.lyricsUri ?: existingGlobal.lyricsUri)
+                        val updatedArt = if (isAuthoritative) file.artworkUri else (file.artworkUri ?: existingGlobal.artworkUri)
+                        val changed = existingGlobal.title != file.title ||
+                            existingGlobal.artist != file.artist ||
+                            existingGlobal.mediaUri != file.mediaUri ||
+                            existingGlobal.driveFolderId != folderId ||
+                            existingGlobal.lyricsUri != updatedLyrics ||
+                            existingGlobal.artworkUri != updatedArt
+                        if (changed) {
+                            crossGroupUpdates.add(
+                                existingGlobal.copy(
+                                    title = file.title,
+                                    artist = file.artist,
+                                    mediaUri = file.mediaUri,
+                                    driveFolderId = folderId,
+                                    lyricsUri = updatedLyrics,
+                                    artworkUri = updatedArt
+                                )
+                            )
+                            metadataUpdatedCount++
+                        }
+                    }
+                    else -> {
+                        val newEntity = PlaylistItemEntity.fromDomain(
+                            file.copy(driveFolderId = folderId),
+                            0,
+                            groupId
+                        )
+                        targetGroupMap[file.id] = newEntity
+                        newCount++
+                    }
+                }
+            }
+
+            // 對目標群組內所有留存與新增項目重新自然排序
+            val sortedList = targetGroupMap.values.toList().sortedWith { a, b ->
+                GoogleDriveService.naturalCompare(a.title, b.title)
+            }
+            val reorderedEntities = sortedList.mapIndexed { index, entity ->
+                entity.copy(sortOrder = index + 1)
+            }
+
+            return FolderSyncPlan(
+                reorderedTargetGroupEntities = reorderedEntities,
+                crossGroupUpdates = crossGroupUpdates,
+                removedEntities = removedEntities,
+                addedCount = newCount,
+                metadataUpdatedCount = metadataUpdatedCount,
+                removedCount = removedEntities.size
+            )
+        }
+    }
 
     // 取得指定群組的播放清單
     fun getPlaylistFlow(groupId: String = "default"): Flow<List<PlaylistItem>> {
@@ -100,11 +241,11 @@ class PlayerRepository(
     }
 
     /**
-     * 深度同步並合併 Google Drive 資料夾項目：
-     * 1. 抓取雲端最新檔案與同資料夾歌詞 (.lrc/.srt/.txt) 及封面圖
-     * 2. 與群組內既有項目合併（補充新檔案並同步更新既有歌曲歌詞/封面）
-     * 3. 依自然排序重新整理整個群組中所有項目的 sortOrder
-     * 4. 即時觸發備份
+     * 深度同步並對帳 Google Drive 資料夾項目：
+     * 1. 抓取雲端最新檔案與同資料夾歌詞 (.lrc/.srt/.txt) 及封面圖（含權威狀態檢查，防網路失敗誤刪）
+     * 2. 移除雲端資料夾已不存在的舊檔案，並同步新增/更新現有曲目（標題、字幕、封面）
+     * 3. 清除舊檔與同步曲目的音訊快取 (SimpleCache)、歌詞快取與封面快取，確保播放內容皆為最新
+     * 4. 依自然排序重新整理整個群組中所有項目的 sortOrder 並觸發備份
      */
     suspend fun syncAndMergeFolderItemsDetailed(
         groupId: String,
@@ -114,76 +255,65 @@ class PlayerRepository(
         if (groupId != "default" && groupDao.getAll().none { it.id == groupId }) {
             groupDao.insert(PlaylistGroupEntity(id = groupId, name = folderName.ifBlank { "雲端資料夾" }))
         }
-        val remoteFiles = gdriveService.fetchFolderAudioFiles(folderId, folderName)
-        if (remoteFiles.isEmpty()) return@withContext SyncFolderResult(0, 0)
+        val fetchResult = gdriveService.fetchFolderAudioFilesWithStatus(folderId, folderName)
+        if (!fetchResult.isAuthoritative && fetchResult.items.isEmpty()) {
+            return@withContext SyncFolderResult(0, 0, 0)
+        }
+        val remoteFiles = fetchResult.items
 
-        // 先取得全域所有已存在曲目（防止曲目曾被手動移至其他自訂清單而漏掉更新或誤搬回預設清單）
         val allExistingEntities = playlistDao.getAll()
-        val globalMap = allExistingEntities.associateBy { it.id }
+        val otherSubscribedFolderIds = subscriptionDao.getAll()
+            .filter { it.type == "GDRIVE" && it.id != folderId }
+            .map { it.id }
+            .toSet()
 
-        val targetGroupEntities = allExistingEntities.filter { it.playlistGroupId == groupId }
-        val targetGroupMap = targetGroupEntities.associateBy { it.id }.toMutableMap()
-        val crossGroupUpdates = mutableListOf<PlaylistItemEntity>()
+        val plan = reconcileFolderSync(
+            groupId = groupId,
+            folderId = folderId,
+            remoteFiles = remoteFiles,
+            isAuthoritative = fetchResult.isAuthoritative,
+            allExistingEntities = allExistingEntities,
+            otherSubscribedFolderIds = otherSubscribedFolderIds
+        )
 
-        var newCount = 0
-        var metadataUpdatedCount = 0
-
-        for (file in remoteFiles) {
-            val existingInGroup = targetGroupMap[file.id]
-            val existingGlobal = globalMap[file.id]
-
-            when {
-                existingInGroup != null -> {
-                    val updatedLyrics = if (!file.lyricsUri.isNullOrBlank()) file.lyricsUri else existingInGroup.lyricsUri
-                    val updatedArt = if (!file.artworkUri.isNullOrBlank()) file.artworkUri else existingInGroup.artworkUri
-                    if (updatedLyrics != existingInGroup.lyricsUri || updatedArt != existingInGroup.artworkUri) {
-                        targetGroupMap[file.id] = existingInGroup.copy(
-                            lyricsUri = updatedLyrics,
-                            artworkUri = updatedArt
-                        )
-                        metadataUpdatedCount++
-                    }
-                }
-                existingGlobal != null -> {
-                    // 曲目已存在於使用者移入的其他清單：就地同步歌詞與封面，保留原歸屬群組
-                    val updatedLyrics = if (!file.lyricsUri.isNullOrBlank()) file.lyricsUri else existingGlobal.lyricsUri
-                    val updatedArt = if (!file.artworkUri.isNullOrBlank()) file.artworkUri else existingGlobal.artworkUri
-                    if (updatedLyrics != existingGlobal.lyricsUri || updatedArt != existingGlobal.artworkUri) {
-                        crossGroupUpdates.add(
-                            existingGlobal.copy(
-                                lyricsUri = updatedLyrics,
-                                artworkUri = updatedArt
-                            )
-                        )
-                        metadataUpdatedCount++
-                    }
-                }
-                else -> {
-                    val newEntity = PlaylistItemEntity.fromDomain(file, 0, groupId)
-                    targetGroupMap[file.id] = newEntity
-                    newCount++
-                }
-            }
+        if (plan.removedEntities.isNotEmpty()) {
+            playlistDao.deleteByIds(plan.removedEntities.map { it.id })
+        }
+        if (plan.reorderedTargetGroupEntities.isNotEmpty()) {
+            playlistDao.insertAll(plan.reorderedTargetGroupEntities)
+        }
+        if (plan.crossGroupUpdates.isNotEmpty()) {
+            playlistDao.insertAll(plan.crossGroupUpdates)
         }
 
-        // 對目標群組內所有項目重新自然排序
-        val allItems = targetGroupMap.values.toList()
-        val sortedList = allItems.sortedWith { a, b ->
-            GoogleDriveService.naturalCompare(a.title, b.title)
+        // 清除舊檔與本次同步曲目的音訊快取，避免殘留舊檔或同名覆寫後仍播到舊快取
+        val cacheEvictTargets = buildList {
+            plan.removedEntities.forEach { add(it.id to it.mediaUri) }
+            remoteFiles.forEach { add(it.id to it.mediaUri) }
         }
-        val reorderedEntities = sortedList.mapIndexed { index, entity ->
-            entity.copy(sortOrder = index + 1)
-        }
+        MediaCacheManager.evictItems(cacheEvictTargets)
 
-        if (reorderedEntities.isNotEmpty()) {
-            playlistDao.insertAll(reorderedEntities)
+        // 清除已移除曲目的本機自訂 LRC，並失效所有受影響曲目的歌詞快取
+        plan.removedEntities.forEach { removed ->
+            lyricsManager?.clearCustomSyncedLrc(context, removed.id)
         }
-        if (crossGroupUpdates.isNotEmpty()) {
-            playlistDao.insertAll(crossGroupUpdates)
+        lyricsManager?.invalidateTracksForSync(
+            remoteFiles.map { it.id } + plan.removedEntities.map { it.id }
+        )
+
+        // 清除已移除與本次同步曲目的封面快取
+        val artUrlsToEvict = buildList {
+            plan.removedEntities.forEach { add(it.artworkUri) }
+            remoteFiles.forEach { add(it.artworkUri) }
         }
-        lyricsManager?.invalidateTracksForSync(remoteFiles.map { it.id })
+        ImageCacheManager.evictUrls(context, artUrlsToEvict)
+
         backupManager.createBackup()
-        return@withContext SyncFolderResult(newCount, metadataUpdatedCount)
+        return@withContext SyncFolderResult(
+            addedCount = plan.addedCount,
+            metadataUpdatedCount = plan.metadataUpdatedCount,
+            removedCount = plan.removedCount
+        )
     }
 
     suspend fun removeItemFromPlaylist(id: String) {

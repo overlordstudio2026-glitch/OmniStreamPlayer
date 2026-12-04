@@ -131,6 +131,29 @@ object ImageCacheManager {
     }
 
     /**
+     * 針對特定已移除或已更新的封面網址，精準清除其記憶體與磁碟快取（不影響其他曲目縮圖）
+     */
+    @OptIn(ExperimentalCoilApi::class)
+    suspend fun evictUrls(context: Context, urls: Collection<String?>) = withContext(Dispatchers.IO) {
+        val validUrls = urls.filterNotNull().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (validUrls.isEmpty()) return@withContext
+        try {
+            val loader = getImageLoader(context)
+            for (url in validUrls) {
+                runCatching { loader.diskCache?.remove(url) }
+            }
+            withContext(Dispatchers.Main) {
+                for (url in validUrls) {
+                    runCatching { loader.memoryCache?.remove(MemoryCache.Key(url)) }
+                }
+            }
+            Log.i(TAG, "Evicted ${validUrls.size} artwork cache entries")
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to evict specific artwork cache entries", e)
+        }
+    }
+
+    /**
      * 智慧解析縮圖網址：
      * - 舊版資料庫若未紀錄 artworkUri 且為 yt_ 曲目，自動由 videoId 補全縮圖網址
      * - 清單小圖優先選用 mqdefault.jpg (320x180 輕量高速)，全螢幕大圖使用 hqdefault.jpg (480x360)

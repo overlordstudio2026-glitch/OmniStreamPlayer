@@ -4,6 +4,7 @@ import com.overlord.omnistream.core.model.MediaSourceType
 import com.overlord.omnistream.core.model.PlaylistItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -282,11 +283,17 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         return@withContext null
     }
 
+    data class FolderFetchResult(
+        val items: List<PlaylistItem>,
+        val isAuthoritative: Boolean
+    )
+
     private data class SingleFolderScanResult(
         val audioItems: MutableList<PlaylistItem>,
         val lyricFiles: MutableList<SidecarFile>,
         val imageFiles: MutableList<SidecarFile>,
-        val subfolders: List<SubfolderEntry>
+        val subfolders: List<SubfolderEntry>,
+        val isAuthoritative: Boolean = false
     )
 
     /**
@@ -296,7 +303,16 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
     suspend fun fetchFolderAudioFiles(
         folderIdOrUrl: String,
         folderName: String
-    ): List<PlaylistItem> = withContext(Dispatchers.IO) {
+    ): List<PlaylistItem> = fetchFolderAudioFilesWithStatus(folderIdOrUrl, folderName).items
+
+    /**
+     * 遞迴抓取母資料夾與所有子資料夾音訊，並回傳 isAuthoritative（僅在根層與所有已走訪子資料夾
+     * 皆取得有效雲端清單時為 true，避免網路異常誤刪現有播放清單曲目）
+     */
+    suspend fun fetchFolderAudioFilesWithStatus(
+        folderIdOrUrl: String,
+        folderName: String
+    ): FolderFetchResult = withContext(Dispatchers.IO) {
         val rootFolderId = extractFolderId(folderIdOrUrl)
         val token = currentAccessToken
 
@@ -308,6 +324,7 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         val allAudioItems = mutableListOf<PlaylistItem>()
         val allLyricFiles = mutableListOf<SidecarFile>()
         val allSpecificImages = mutableListOf<SidecarFile>()
+        var allScansAuthoritative = true
 
         while (queue.isNotEmpty() && visitedFolderIds.size < MAX_TOTAL_FOLDERS) {
             val (current, depth) = queue.removeFirst()
@@ -320,6 +337,9 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
             }
 
             val scan = scanSingleFolder(current.id, artistLabel, token)
+            if (!scan.isAuthoritative) {
+                allScansAuthoritative = false
+            }
             for (item in scan.audioItems) {
                 if (seenAudioIds.add(item.id)) {
                     // 統一歸屬到母資料夾 rootFolderId，以便母資料夾專屬清單完整追蹤所有子層曲目
@@ -343,10 +363,18 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
             }
         }
 
+        // 若因達到 MAX_TOTAL_FOLDERS 上限仍有未掃描完的子資料夾，不視為可安全刪舊檔的完整快照
+        if (queue.isNotEmpty()) {
+            allScansAuthoritative = false
+        }
+
         // 若音訊與字幕分置於不同子資料夾，進行跨子資料夾安全補漏配對（不會覆寫已命中的同資料夾字幕）
         attachMatchingSidecars(allAudioItems, allLyricFiles, allSpecificImages)
         allAudioItems.sortWith { a, b -> naturalCompare(a.title, b.title) }
-        return@withContext allAudioItems
+        return@withContext FolderFetchResult(
+            items = allAudioItems,
+            isAuthoritative = visitedFolderIds.isNotEmpty() && allScansAuthoritative
+        )
     }
 
     private fun scanSingleFolder(
@@ -355,9 +383,7 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         token: String?
     ): SingleFolderScanResult {
         val apiScan = fetchSingleViaDriveV3Api(folderId, artistLabel, token)
-        if (apiScan.audioItems.isNotEmpty() || apiScan.lyricFiles.isNotEmpty() ||
-            apiScan.imageFiles.isNotEmpty() || apiScan.subfolders.isNotEmpty()
-        ) {
+        if (apiScan.isAuthoritative) {
             attachMatchingSidecars(apiScan.audioItems, apiScan.lyricFiles, apiScan.imageFiles)
             return apiScan
         }
@@ -434,11 +460,16 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         val imageFiles = mutableListOf<SidecarFile>()
         val subfolders = mutableListOf<SubfolderEntry>()
         var pageToken: String? = null
+        var gotValidPage = false
+        var hadError = false
         val query = "'$folderId' in parents and trashed = false"
 
         do {
             val httpUrlBuilder = baseDriveApiUrl.toHttpUrlOrNull()?.newBuilder()
-                ?: break
+                ?: run {
+                    hadError = true
+                    break
+                }
             httpUrlBuilder.addQueryParameter("q", query)
             httpUrlBuilder.addQueryParameter("pageSize", "1000")
             httpUrlBuilder.addQueryParameter("fields", "nextPageToken,files(id,name,mimeType,size)")
@@ -451,7 +482,10 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                 httpUrlBuilder.addQueryParameter("pageToken", pageToken)
             }
 
-            val reqBuilder = Request.Builder().url(httpUrlBuilder.build())
+            val reqBuilder = Request.Builder()
+                .url(httpUrlBuilder.build())
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .addHeader("Cache-Control", "no-cache")
             if (token != null) {
                 reqBuilder.addHeader("Authorization", "Bearer $token")
             }
@@ -460,17 +494,31 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                 val response = client.newCall(reqBuilder.build()).execute()
                 val body = response.body?.string() ?: ""
                 if (!response.isSuccessful) {
+                    hadError = true
                     break
                 }
+                val parsedJson = JSONObject(body)
+                if (!parsedJson.has("files")) {
+                    hadError = true
+                    break
+                }
+                gotValidPage = true
                 pageToken = parseDriveV3ResponseJson(body, folderId, folderName, token, result, lyricFiles, imageFiles, subfolders)
             } catch (e: Exception) {
                 e.printStackTrace()
+                hadError = true
                 break
             }
         } while (pageToken != null)
 
         result.sortWith { a, b -> naturalCompare(a.title, b.title) }
-        return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders)
+        return SingleFolderScanResult(
+            audioItems = result,
+            lyricFiles = lyricFiles,
+            imageFiles = imageFiles,
+            subfolders = subfolders,
+            isAuthoritative = gotValidPage && !hadError
+        )
     }
 
     /**
@@ -498,19 +546,26 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
 
         val request = Request.Builder()
             .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .addHeader("Cache-Control", "no-cache")
             .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
             .build()
 
+        var isAuthoritative = false
         try {
             val response = client.newCall(request).execute()
-            val html = response.body?.string() ?: return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders)
-            parsePublicHtmlFolder(html, folderId, folderName, result, lyricFiles, imageFiles, subfolders)
+            if (response.isSuccessful) {
+                val html = response.body?.string() ?: return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders, false)
+                parsePublicHtmlFolder(html, folderId, folderName, result, lyricFiles, imageFiles, subfolders)
+                isAuthoritative = html.contains("window['_DRIVE_ivd']") ||
+                    result.isNotEmpty() || subfolders.isNotEmpty() || lyricFiles.isNotEmpty()
+            }
         } catch (e: Exception) {
             e.printStackTrace()
         }
 
         result.sortWith { a, b -> naturalCompare(a.title, b.title) }
-        return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders)
+        return SingleFolderScanResult(result, lyricFiles, imageFiles, subfolders, isAuthoritative)
     }
 
     internal fun parsePublicHtmlFolder(
