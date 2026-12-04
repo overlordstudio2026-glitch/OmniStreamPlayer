@@ -466,10 +466,10 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
 
         do {
             val httpUrlBuilder = baseDriveApiUrl.toHttpUrlOrNull()?.newBuilder()
-                ?: run {
-                    hadError = true
-                    break
-                }
+            if (httpUrlBuilder == null) {
+                hadError = true
+                break
+            }
             httpUrlBuilder.addQueryParameter("q", query)
             httpUrlBuilder.addQueryParameter("pageSize", "1000")
             httpUrlBuilder.addQueryParameter("fields", "nextPageToken,files(id,name,mimeType,size)")
