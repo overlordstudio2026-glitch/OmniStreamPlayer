@@ -77,7 +77,64 @@ class PlayerRepository(
         val removedCount: Int
     )
 
+    internal data class PlaybackRestorePlan(
+        val groupId: String,
+        val items: List<PlaylistItem>,
+        val startIndex: Int,
+        val startPositionMs: Long
+    )
+
     companion object {
+        /**
+         * 比較 Room 與 SharedPreferences 兩份斷點記憶，回傳時間戳較新且具合法 currentItemId 的那一份
+         */
+        internal fun pickLatestPlaybackState(
+            roomState: PlaybackStateEntity?,
+            prefsState: PlaybackStateEntity?
+        ): PlaybackStateEntity? {
+            val validRoom = roomState?.takeIf { !it.currentItemId.isNullOrBlank() }
+            val validPrefs = prefsState?.takeIf { !it.currentItemId.isNullOrBlank() }
+            return when {
+                validRoom == null -> validPrefs
+                validPrefs == null -> validRoom
+                validPrefs.lastUpdated >= validRoom.lastUpdated -> validPrefs
+                else -> validRoom
+            }
+        }
+
+        /**
+         * 跨所有播放清單群組定位上次播放的曲目與精準時間軸，避免硬編碼 "default" 導致誤跳回第一首
+         */
+        internal fun resolvePlaybackRestorePlan(
+            savedState: PlaybackStateEntity?,
+            allEntities: List<PlaylistItemEntity>
+        ): PlaybackRestorePlan? {
+            val targetId = savedState?.currentItemId?.takeIf { it.isNotBlank() } ?: return null
+            val matchedEntity = allEntities.firstOrNull { it.id == targetId } ?: return null
+            val targetGroupId = matchedEntity.playlistGroupId.ifBlank { "default" }
+            val groupEntities = allEntities
+                .filter { it.playlistGroupId == targetGroupId }
+                .sortedWith(compareBy<PlaylistItemEntity> { it.sortOrder }.thenBy { it.addedTime })
+            if (groupEntities.isEmpty()) return null
+
+            val startIndex = groupEntities.indexOfFirst { it.id == targetId }
+            if (startIndex < 0) return null
+
+            val rawPos = savedState.currentPositionMs.coerceAtLeast(0L)
+            val dur = matchedEntity.durationMs
+            val safePos = if (dur > 3000L && rawPos >= dur - 1500L) {
+                (dur - 2000L).coerceAtLeast(0L)
+            } else {
+                rawPos
+            }
+
+            return PlaybackRestorePlan(
+                groupId = targetGroupId,
+                items = groupEntities.map { it.toDomain() },
+                startIndex = startIndex,
+                startPositionMs = safePos
+            )
+        }
         /**
          * 純函式同步對帳邏輯：
          * - 新增雲端新檔案、更新既有檔案標題/歸屬/字幕/封面
@@ -562,15 +619,60 @@ class PlayerRepository(
         return@withContext list
     }
 
-    // 斷點續播狀態
+    // 斷點續播狀態（Room + 同步 SharedPreferences 雙重持久化，防止劃掉 App 時遺失最後幾秒進度）
+    private val checkpointPrefs by lazy {
+        context.getSharedPreferences("omnistream_playback_checkpoint", Context.MODE_PRIVATE)
+    }
+
+    fun savePlaybackCheckpointSync(
+        currentId: String?,
+        positionMs: Long,
+        isPlaying: Boolean,
+        commitNow: Boolean = false
+    ) {
+        if (currentId.isNullOrBlank()) return
+        val safePos = positionMs.coerceAtLeast(0L)
+        val now = System.currentTimeMillis()
+        val editor = checkpointPrefs.edit()
+            .putString("current_item_id", currentId)
+            .putLong("current_position_ms", safePos)
+            .putBoolean("is_playing", isPlaying)
+            .putLong("last_updated", now)
+        if (commitNow) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
+    }
+
+    private fun readPlaybackCheckpointPrefs(): PlaybackStateEntity? {
+        val id = checkpointPrefs.getString("current_item_id", null)?.takeIf { it.isNotBlank() } ?: return null
+        return PlaybackStateEntity(
+            currentItemId = id,
+            currentPositionMs = checkpointPrefs.getLong("current_position_ms", 0L).coerceAtLeast(0L),
+            isPlaying = checkpointPrefs.getBoolean("is_playing", false),
+            lastUpdated = checkpointPrefs.getLong("last_updated", 0L)
+        )
+    }
+
     fun getPlaybackStateFlow(): Flow<PlaybackStateEntity?> = playbackStateDao.getStateFlow()
     suspend fun getPlaybackState(): PlaybackStateEntity? = playbackStateDao.getState()
+    suspend fun getLatestPlaybackState(): PlaybackStateEntity? {
+        val roomState = runCatching { playbackStateDao.getState() }.getOrNull()
+        val prefsState = runCatching { readPlaybackCheckpointPrefs() }.getOrNull()
+        return pickLatestPlaybackState(roomState, prefsState)
+    }
+
     suspend fun savePlaybackState(currentId: String?, positionMs: Long, isPlaying: Boolean) {
+        if (currentId.isNullOrBlank()) return
+        val safePos = positionMs.coerceAtLeast(0L)
+        savePlaybackCheckpointSync(currentId, safePos, isPlaying, commitNow = false)
         playbackStateDao.saveState(
             PlaybackStateEntity(
                 currentItemId = currentId,
-                currentPositionMs = positionMs,
-                isPlaying = isPlaying
+                currentPositionMs = safePos,
+                isPlaying = isPlaying,
+                lastUpdated = System.currentTimeMillis()
             )
         )
     }

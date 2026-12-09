@@ -263,9 +263,10 @@ class OmniMediaSessionService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
-                // 使用者手動 Seek 時，重設淡化狀態與音量避免卡死
+                // 使用者手動 Seek 時，重設淡化狀態與音量避免卡死，並即時記下新時間軸
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     crossfadeManager.cancelFadeAndResetVolume(1.0f)
+                    saveCurrentPlaybackProgress()
                 }
             }
 
@@ -448,13 +449,17 @@ class OmniMediaSessionService : MediaSessionService() {
         }
     }
 
-    private fun saveCurrentPlaybackProgress() {
+    private fun saveCurrentPlaybackProgress(commitNow: Boolean = false) {
         val currentItem = exoPlayer.currentMediaItem ?: return
-        val currentPosition = exoPlayer.currentPosition
+        val currentId = currentItem.mediaId.takeIf { it.isNotBlank() } ?: return
+        val currentPosition = exoPlayer.currentPosition.coerceAtLeast(0L)
+        if (exoPlayer.playbackState == Player.STATE_IDLE && currentPosition == 0L) return
         val isPlaying = exoPlayer.isPlaying
         val app = applicationContext as OmniStreamApp
+        // 先同步寫入快速斷點快取，確保使用者直接劃掉 App 時也不會遺失最後時間軸
+        app.repository.savePlaybackCheckpointSync(currentId, currentPosition, isPlaying, commitNow = commitNow)
         serviceScope.launch(Dispatchers.IO) {
-            app.repository.savePlaybackState(currentItem.mediaId, currentPosition, isPlaying)
+            app.repository.savePlaybackState(currentId, currentPosition, isPlaying)
         }
     }
 
@@ -499,6 +504,12 @@ class OmniMediaSessionService : MediaSessionService() {
         return mediaSession
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // 使用者從最近任務劃掉關閉播放器時，立即同步寫入當下曲目與時間軸
+        saveCurrentPlaybackProgress(commitNow = true)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         try {
             audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback)
@@ -512,7 +523,7 @@ class OmniMediaSessionService : MediaSessionService() {
         }
         if (wakeLock?.isHeld == true) wakeLock?.release()
         if (wifiLock?.isHeld == true) wifiLock?.release()
-        saveCurrentPlaybackProgress()
+        saveCurrentPlaybackProgress(commitNow = true)
         progressTrackerJob?.cancel()
         mediaSession?.run {
             player.release()

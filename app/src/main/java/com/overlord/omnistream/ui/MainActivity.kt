@@ -36,6 +36,7 @@ import com.overlord.omnistream.ui.components.MiniPlayerBar
 import com.overlord.omnistream.ui.screens.*
 import com.overlord.omnistream.ui.theme.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -44,6 +45,7 @@ import java.util.concurrent.TimeUnit
 class MainActivity : ComponentActivity() {
 
     private lateinit var playbackController: PlaybackController
+    private val restoredGroupIdFlow = MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,6 +84,13 @@ class MainActivity : ComponentActivity() {
                 val prefs = remember { getSharedPreferences("omnistream_prefs", Context.MODE_PRIVATE) }
                 val initialGroupId = remember { prefs.getString("last_group_id", "default") ?: "default" }
                 var currentGroupId by remember { mutableStateOf(initialGroupId) }
+                val restoredGroupId by restoredGroupIdFlow.collectAsState()
+                LaunchedEffect(restoredGroupId) {
+                    val gid = restoredGroupId
+                    if (!gid.isNullOrBlank()) {
+                        currentGroupId = gid
+                    }
+                }
                 var isSyncingGDrive by remember { mutableStateOf(false) }
                 var isSyncingYouTube by remember { mutableStateOf(false) }
 
@@ -862,21 +871,55 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun persistCurrentPlaybackSnapshot() {
+        if (!::playbackController.isInitialized) return
+        val snapshot = playbackController.getCurrentSnapshot() ?: return
+        val (mediaId, posMs, playing) = snapshot
+        val repo = (application as OmniStreamApp).repository
+        repo.savePlaybackCheckpointSync(mediaId, posMs, playing, commitNow = true)
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { repo.savePlaybackState(mediaId, posMs, playing) }
+        }
+    }
+
+    override fun onPause() {
+        persistCurrentPlaybackSnapshot()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        persistCurrentPlaybackSnapshot()
+        super.onStop()
+    }
+
     private fun restorePreviousPlaybackState(repo: com.overlord.omnistream.data.repository.PlayerRepository) {
+        // 若背景播放服務已經在播放或已有載入曲目，絕不覆蓋或暫停目前的播放狀態
+        if (playbackController.hasActiveMediaItem()) return
+
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val lastState = repo.getPlaybackState()
-                val playlist = repo.getPlaylistItems("default")
+                val lastState = repo.getLatestPlaybackState()
+                val allEntities = repo.playlistDao.getAll()
+                val plan = com.overlord.omnistream.data.repository.PlayerRepository.resolvePlaybackRestorePlan(
+                    savedState = lastState,
+                    allEntities = allEntities
+                )
 
-                if (lastState != null && playlist.isNotEmpty()) {
-                    val index = playlist.indexOfFirst { it.id == lastState.currentItemId }.coerceAtLeast(0)
+                if (plan != null) {
+                    getSharedPreferences("omnistream_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("last_group_id", plan.groupId)
+                        .apply()
+                    restoredGroupIdFlow.value = plan.groupId
+
                     withContext(Dispatchers.Main) {
-                        playbackController.setPlaylistAndPlay(
-                            items = playlist,
-                            startIndex = index,
-                            startPositionMs = lastState.currentPositionMs
-                        )
-                        playbackController.pause()
+                        if (!playbackController.hasActiveMediaItem()) {
+                            playbackController.preparePlaylistPaused(
+                                items = plan.items,
+                                startIndex = plan.startIndex,
+                                startPositionMs = plan.startPositionMs
+                            )
+                        }
                     }
                 }
             } catch (e: Throwable) {
@@ -907,6 +950,7 @@ class MainActivity : ComponentActivity() {
 
 
     override fun onDestroy() {
+        persistCurrentPlaybackSnapshot()
         playbackController.release()
         super.onDestroy()
     }

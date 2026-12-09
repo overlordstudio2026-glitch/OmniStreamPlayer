@@ -264,35 +264,80 @@ class PlaybackController(private val context: Context) {
         }
     }
 
+    fun hasActiveMediaItem(): Boolean {
+        val controller = mediaController ?: return false
+        return controller.currentMediaItem != null && controller.mediaItemCount > 0
+    }
+
+    fun getCurrentSnapshot(): Triple<String, Long, Boolean>? {
+        val controller = mediaController ?: return null
+        val item = controller.currentMediaItem ?: return null
+        val id = item.mediaId.takeIf { it.isNotBlank() } ?: return null
+        val pos = controller.currentPosition.coerceAtLeast(0L)
+        return Triple(id, pos, controller.isPlaying)
+    }
+
+    private fun buildMediaItems(items: List<PlaylistItem>): List<MediaItem> {
+        return items.map { item ->
+            val resolvedArtUrl = com.overlord.omnistream.core.cache.ImageCacheManager.resolveArtworkUrl(
+                mediaId = item.id,
+                artworkUri = item.artworkUri,
+                highQuality = true
+            )
+            val metaBuilder = MediaMetadata.Builder()
+                .setTitle(item.title)
+                .setArtist(item.artist)
+            if (!resolvedArtUrl.isNullOrBlank()) {
+                metaBuilder.setArtworkUri(android.net.Uri.parse(resolvedArtUrl))
+            }
+            if (!item.lyricsUri.isNullOrBlank()) {
+                val extras = android.os.Bundle().apply {
+                    putString("LYRICS_URI", item.lyricsUri)
+                }
+                metaBuilder.setExtras(extras)
+            }
+            MediaItem.Builder()
+                .setMediaId(item.id)
+                .setUri(item.mediaUri)
+                .setMediaMetadata(metaBuilder.build())
+                .build()
+        }
+    }
+
+    /**
+     * 斷點續播專用：將指定播放清單與上次進度預載至播放器並保持暫停（不自動出聲、不覆蓋 0ms）
+     */
+    fun preparePlaylistPaused(items: List<PlaylistItem>, startIndex: Int = 0, startPositionMs: Long = 0L) {
+        runOnMainThread {
+            val controller = mediaController ?: return@runOnMainThread
+            if (items.isEmpty()) return@runOnMainThread
+            val safeIndex = startIndex.coerceIn(0, items.lastIndex)
+            val safePos = startPositionMs.coerceAtLeast(0L)
+            val mediaItems = buildMediaItems(items)
+
+            controller.playWhenReady = false
+            controller.setMediaItems(mediaItems, safeIndex, safePos)
+            controller.prepare()
+
+            _isPlaying.value = false
+            _currentMediaItem.value = mediaItems[safeIndex]
+            _currentPositionMs.value = safePos
+            val itemDur = items[safeIndex].durationMs
+            if (itemDur > 0L) {
+                _durationMs.value = itemDur
+            }
+        }
+    }
+
     fun setPlaylistAndPlay(items: List<PlaylistItem>, startIndex: Int = 0, startPositionMs: Long = 0L) {
         runOnMainThread {
             val controller = mediaController ?: return@runOnMainThread
-            val mediaItems = items.map { item ->
-                val resolvedArtUrl = com.overlord.omnistream.core.cache.ImageCacheManager.resolveArtworkUrl(
-                    mediaId = item.id,
-                    artworkUri = item.artworkUri,
-                    highQuality = true
-                )
-                val metaBuilder = MediaMetadata.Builder()
-                    .setTitle(item.title)
-                    .setArtist(item.artist)
-                if (!resolvedArtUrl.isNullOrBlank()) {
-                    metaBuilder.setArtworkUri(android.net.Uri.parse(resolvedArtUrl))
-                }
-                if (!item.lyricsUri.isNullOrBlank()) {
-                    val extras = android.os.Bundle().apply {
-                        putString("LYRICS_URI", item.lyricsUri)
-                    }
-                    metaBuilder.setExtras(extras)
-                }
-                MediaItem.Builder()
-                    .setMediaId(item.id)
-                    .setUri(item.mediaUri)
-                    .setMediaMetadata(metaBuilder.build())
-                    .build()
-            }
-            _currentPositionMs.value = startPositionMs
-            controller.setMediaItems(mediaItems, startIndex, startPositionMs)
+            if (items.isEmpty()) return@runOnMainThread
+            val safeIndex = startIndex.coerceIn(0, items.lastIndex)
+            val safePos = startPositionMs.coerceAtLeast(0L)
+            val mediaItems = buildMediaItems(items)
+            _currentPositionMs.value = safePos
+            controller.setMediaItems(mediaItems, safeIndex, safePos)
             controller.prepare()
             controller.play()
         }

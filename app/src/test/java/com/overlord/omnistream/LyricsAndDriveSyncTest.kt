@@ -4,6 +4,7 @@ import com.overlord.omnistream.core.cache.MediaCacheManager
 import com.overlord.omnistream.core.model.MediaSourceType
 import com.overlord.omnistream.core.model.PlaylistItem
 import com.overlord.omnistream.data.gdrive.GoogleDriveService
+import com.overlord.omnistream.data.local.entity.PlaybackStateEntity
 import com.overlord.omnistream.data.local.entity.PlaylistItemEntity
 import com.overlord.omnistream.data.lyrics.LyricsManager
 import com.overlord.omnistream.data.repository.PlayerRepository
@@ -573,5 +574,128 @@ class LyricsAndDriveSyncTest {
         assertTrue(MediaCacheManager.matchesCacheKey(ucUri, ucUri, mediaId))
         assertTrue(MediaCacheManager.matchesCacheKey(v3Uri, ucUri, mediaId))
         assertFalse(MediaCacheManager.matchesCacheKey(otherUri, ucUri, mediaId))
+    }
+
+    @Test
+    fun testResolvePlaybackRestorePlanAcrossCustomPlaylistGroup() {
+        val allItems = listOf(
+            // 預設清單的第一首（舊版 bug 會錯誤跳回這首）
+            PlaylistItemEntity(
+                id = "gdrive_default_first",
+                title = "預設清單第一首",
+                artist = "Default",
+                durationMs = 180_000L,
+                mediaUri = "https://example.com/default1.mp3",
+                sourceType = MediaSourceType.GDRIVE.name,
+                artworkUri = null,
+                lyricsUri = null,
+                driveFolderId = "f_def",
+                ytChannelId = null,
+                sortOrder = 1,
+                addedTime = 100L,
+                playlistGroupId = "default"
+            ),
+            // 自訂雲端清單的第 1 首與第 2 首
+            PlaylistItemEntity(
+                id = "gdrive_custom_1",
+                title = "01_第一首",
+                artist = "霸王色有聲書",
+                durationMs = 600_000L,
+                mediaUri = "https://example.com/custom1.mp3",
+                sourceType = MediaSourceType.GDRIVE.name,
+                artworkUri = null,
+                lyricsUri = null,
+                driveFolderId = "f_custom",
+                ytChannelId = null,
+                sortOrder = 1,
+                addedTime = 200L,
+                playlistGroupId = "grp_audiobooks"
+            ),
+            PlaylistItemEntity(
+                id = "gdrive_custom_2",
+                title = "02_上次聽到這首",
+                artist = "霸王色有聲書",
+                durationMs = 600_000L,
+                mediaUri = "https://example.com/custom2.mp3",
+                sourceType = MediaSourceType.GDRIVE.name,
+                artworkUri = null,
+                lyricsUri = null,
+                driveFolderId = "f_custom",
+                ytChannelId = null,
+                sortOrder = 2,
+                addedTime = 201L,
+                playlistGroupId = "grp_audiobooks"
+            )
+        )
+
+        val savedState = PlaybackStateEntity(
+            currentItemId = "gdrive_custom_2",
+            currentPositionMs = 245_678L,
+            isPlaying = false,
+            lastUpdated = 1000L
+        )
+
+        val plan = PlayerRepository.resolvePlaybackRestorePlan(savedState, allItems)
+        assertNotNull(plan)
+        assertEquals("grp_audiobooks", plan!!.groupId)
+        assertEquals(2, plan.items.size)
+        assertEquals(1, plan.startIndex)
+        assertEquals("gdrive_custom_2", plan.items[plan.startIndex].id)
+        assertEquals(245_678L, plan.startPositionMs)
+    }
+
+    @Test
+    fun testResolvePlaybackRestorePlanHandlesNearEndAndMissingItem() {
+        val item = PlaylistItemEntity(
+            id = "gdrive_book_1",
+            title = "有聲書 1",
+            artist = "Books",
+            durationMs = 100_000L,
+            mediaUri = "https://example.com/book1.mp3",
+            sourceType = MediaSourceType.GDRIVE.name,
+            artworkUri = null,
+            lyricsUri = null,
+            driveFolderId = "f_book",
+            ytChannelId = null,
+            sortOrder = 1,
+            addedTime = 100L,
+            playlistGroupId = "grp_books"
+        )
+
+        // 接近尾端（99.5s / 100s）時，應安全微退 2 秒避免一開啟直接結束
+        val nearEndPlan = PlayerRepository.resolvePlaybackRestorePlan(
+            PlaybackStateEntity(currentItemId = "gdrive_book_1", currentPositionMs = 99_500L),
+            listOf(item)
+        )
+        assertNotNull(nearEndPlan)
+        assertEquals(98_000L, nearEndPlan!!.startPositionMs)
+
+        // 若上次曲目已被刪除，應回傳 null（不可任意亂跳到預設清單第一首）
+        val missingPlan = PlayerRepository.resolvePlaybackRestorePlan(
+            PlaybackStateEntity(currentItemId = "gdrive_deleted_id", currentPositionMs = 12_000L),
+            listOf(item)
+        )
+        assertNull(missingPlan)
+    }
+
+    @Test
+    fun testPickLatestPlaybackStatePrefersNewerCheckpoint() {
+        val olderRoom = PlaybackStateEntity(
+            currentItemId = "gdrive_old",
+            currentPositionMs = 30_000L,
+            isPlaying = true,
+            lastUpdated = 1000L
+        )
+        val newerPrefs = PlaybackStateEntity(
+            currentItemId = "gdrive_latest",
+            currentPositionMs = 123_456L,
+            isPlaying = false,
+            lastUpdated = 2000L
+        )
+
+        val picked = PlayerRepository.pickLatestPlaybackState(olderRoom, newerPrefs)
+        assertNotNull(picked)
+        assertEquals("gdrive_latest", picked!!.currentItemId)
+        assertEquals(123_456L, picked.currentPositionMs)
     }
 }
