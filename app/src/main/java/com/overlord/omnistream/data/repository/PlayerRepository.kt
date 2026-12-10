@@ -43,12 +43,48 @@ class PlayerRepository(
     val backupManager by lazy { com.overlord.omnistream.data.backup.ConfigBackupManager(context, database) }
 
 
-    // 播放清單群組
+    // 播放清單群組（全 App 單一權威入口）
     fun getPlaylistGroupsFlow(): Flow<List<PlaylistGroupEntity>> = groupDao.getAllFlow()
 
     suspend fun createPlaylistGroup(id: String, name: String) {
-        groupDao.insert(PlaylistGroupEntity(id = id, name = name))
+        groupDao.insert(PlaylistGroupEntity(id = id, name = name.trim().ifBlank { "未命名清單" }))
         backupManager.createBackup()
+    }
+
+    /**
+     * 依名稱取得或建立播放清單群組（同名不重複建立，全 App 統一邏輯）
+     */
+    suspend fun getOrCreatePlaylistGroupByName(name: String): PlaylistGroupEntity = withContext(Dispatchers.IO) {
+        val cleanName = name.trim().ifBlank { "未命名清單" }
+        val existing = groupDao.getAll().firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+        if (existing != null) return@withContext existing
+
+        val newEntity = PlaylistGroupEntity(
+            id = "grp_" + java.util.UUID.randomUUID().toString().take(8),
+            name = cleanName
+        )
+        groupDao.insert(newEntity)
+        backupManager.createBackup()
+        newEntity
+    }
+
+    /**
+     * 統一解析目標播放清單 ID（供 Google 雲端、YouTube 頻道、YouTube 播放清單共用，避免各分頁各自實作）
+     */
+    suspend fun resolveTargetPlaylistGroup(
+        targetOption: String,
+        defaultName: String,
+        customNewName: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        val allGroups = groupDao.getAll()
+        val decision = resolveGroupTargetDecision(targetOption, defaultName, customNewName, allGroups)
+        if (decision.existingGroupId != null) {
+            decision.existingGroupId
+        } else {
+            val newId = "grp_" + java.util.UUID.randomUUID().toString().take(8)
+            createPlaylistGroup(newId, decision.newGroupNameToCreate ?: defaultName.ifBlank { "未命名清單" })
+            newId
+        }
     }
 
     suspend fun renamePlaylistGroup(id: String, newName: String) {
@@ -84,7 +120,55 @@ class PlayerRepository(
         val startPositionMs: Long
     )
 
+    internal data class GroupTargetDecision(
+        val existingGroupId: String?,
+        val newGroupNameToCreate: String?
+    )
+
     companion object {
+        /**
+         * 純函式清單目標解析規則（全 App 單一邏輯）：
+         * - "__AUTO__"：以 defaultName 比對現有清單（忽略大小寫），已有則重用、沒有則新建
+         * - "__CUSTOM__"：以 customNewName（空白時回退 defaultName）比對現有清單，已有則重用、沒有則新建
+         * - 其他值：視為既有群組 ID；若存在則直接使用，否則回退 "default"
+         */
+        internal fun resolveGroupTargetDecision(
+            targetOption: String,
+            defaultName: String,
+            customNewName: String?,
+            existingGroups: List<PlaylistGroupEntity>
+        ): GroupTargetDecision {
+            return when (targetOption) {
+                "__AUTO__" -> {
+                    val cleanName = defaultName.trim().ifBlank { "未命名清單" }
+                    val matched = existingGroups.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+                    if (matched != null) {
+                        GroupTargetDecision(existingGroupId = matched.id, newGroupNameToCreate = null)
+                    } else {
+                        GroupTargetDecision(existingGroupId = null, newGroupNameToCreate = cleanName)
+                    }
+                }
+                "__CUSTOM__" -> {
+                    val cleanName = customNewName?.trim()?.takeIf { it.isNotBlank() }
+                        ?: defaultName.trim().ifBlank { "未命名清單" }
+                    val matched = existingGroups.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+                    if (matched != null) {
+                        GroupTargetDecision(existingGroupId = matched.id, newGroupNameToCreate = null)
+                    } else {
+                        GroupTargetDecision(existingGroupId = null, newGroupNameToCreate = cleanName)
+                    }
+                }
+                else -> {
+                    val existing = existingGroups.firstOrNull { it.id == targetOption }
+                    if (existing != null) {
+                        GroupTargetDecision(existingGroupId = existing.id, newGroupNameToCreate = null)
+                    } else {
+                        GroupTargetDecision(existingGroupId = "default", newGroupNameToCreate = null)
+                    }
+                }
+            }
+        }
+
         /**
          * 比較 Room 與 SharedPreferences 兩份斷點記憶，回傳時間戳較新且具合法 currentItemId 的那一份
          */

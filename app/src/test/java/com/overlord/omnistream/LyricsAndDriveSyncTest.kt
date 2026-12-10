@@ -5,6 +5,7 @@ import com.overlord.omnistream.core.model.MediaSourceType
 import com.overlord.omnistream.core.model.PlaylistItem
 import com.overlord.omnistream.data.gdrive.GoogleDriveService
 import com.overlord.omnistream.data.local.entity.PlaybackStateEntity
+import com.overlord.omnistream.data.local.entity.PlaylistGroupEntity
 import com.overlord.omnistream.data.local.entity.PlaylistItemEntity
 import com.overlord.omnistream.data.lyrics.LyricsManager
 import com.overlord.omnistream.data.repository.PlayerRepository
@@ -697,5 +698,36 @@ class LyricsAndDriveSyncTest {
         assertNotNull(picked)
         assertEquals("gdrive_latest", picked!!.currentItemId)
         assertEquals(123_456L, picked.currentPositionMs)
+    }
+
+    @Test
+    fun testUnifiedResolveGroupTargetDecisionAcrossAllTabs() {
+        val existing = listOf(
+            PlaylistGroupEntity(id = "default", name = "預設清單", createdAt = 0L),
+            PlaylistGroupEntity(id = "grp_music", name = "Music", createdAt = 100L),
+            PlaylistGroupEntity(id = "grp_podcast", name = "20261110_單人podcast測試", createdAt = 200L)
+        )
+
+        // 1. __AUTO__ 命中現有同名清單（忽略大小寫）-> 重用，不重複建立
+        val reuseAuto = PlayerRepository.resolveGroupTargetDecision("__AUTO__", "music", null, existing)
+        assertEquals("grp_music", reuseAuto.existingGroupId)
+        assertNull(reuseAuto.newGroupNameToCreate)
+
+        // 2. __AUTO__ 未命中 -> 回傳需新建的標準名稱
+        val createAuto = PlayerRepository.resolveGroupTargetDecision("__AUTO__", "  新清單A  ", null, existing)
+        assertNull(createAuto.existingGroupId)
+        assertEquals("新清單A", createAuto.newGroupNameToCreate)
+
+        // 3. __CUSTOM__ 命中現有同名清單 -> 重用，不重複建立
+        val reuseCustom = PlayerRepository.resolveGroupTargetDecision("__CUSTOM__", "fallback", "Music", existing)
+        assertEquals("grp_music", reuseCustom.existingGroupId)
+        assertNull(reuseCustom.newGroupNameToCreate)
+
+        // 4. 指定現有 groupId -> 直接使用；若 groupId 已不存在則安全回退 default
+        val pickExisting = PlayerRepository.resolveGroupTargetDecision("grp_podcast", "ignored", null, existing)
+        assertEquals("grp_podcast", pickExisting.existingGroupId)
+
+        val fallbackDeleted = PlayerRepository.resolveGroupTargetDecision("grp_deleted", "ignored", null, existing)
+        assertEquals("default", fallbackDeleted.existingGroupId)
     }
 }

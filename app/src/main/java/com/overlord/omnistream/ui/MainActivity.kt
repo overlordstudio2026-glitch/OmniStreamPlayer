@@ -237,10 +237,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onCreateGroup = { name ->
                                     lifecycleScope.launch(Dispatchers.IO) {
-                                        val gid = "grp_" + UUID.randomUUID().toString().take(8)
-                                        repo.createPlaylistGroup(gid, name)
-                                        currentGroupId = gid
-                                        prefs.edit().putString("last_group_id", gid).apply()
+                                        val group = repo.getOrCreatePlaylistGroupByName(name)
+                                        currentGroupId = group.id
+                                        prefs.edit().putString("last_group_id", group.id).apply()
                                     }
                                 },
                                 onRenameGroup = { gid, newName ->
@@ -408,32 +407,15 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
 
-                                        // 計算目標 PlaylistGroupId
-                                        val targetGid = when (targetOption) {
-                                            "__AUTO__" -> {
-                                                val matchedGroup = repo.groupDao.getAll().firstOrNull {
-                                                    it.name.equals(finalName, ignoreCase = true)
-                                                }
-                                                val resolvedGid = if (matchedGroup != null) {
-                                                    matchedGroup.id
-                                                } else {
-                                                    val newGid = "grp_" + UUID.randomUUID().toString().take(8)
-                                                    repo.createPlaylistGroup(newGid, finalName)
-                                                    newGid
-                                                }
-                                                currentGroupId = resolvedGid
-                                                prefs.edit().putString("last_group_id", resolvedGid).apply()
-                                                resolvedGid
-                                            }
-                                            "__CUSTOM__" -> {
-                                                val newGid = "grp_" + UUID.randomUUID().toString().take(8)
-                                                val groupName = customNewName?.ifBlank { finalName } ?: finalName
-                                                repo.createPlaylistGroup(newGid, groupName)
-                                                currentGroupId = newGid
-                                                prefs.edit().putString("last_group_id", newGid).apply()
-                                                newGid
-                                            }
-                                            else -> targetOption
+                                        // 統一由 PlayerRepository 解析或建立目標 PlaylistGroupId
+                                        val targetGid = repo.resolveTargetPlaylistGroup(
+                                            targetOption = targetOption,
+                                            defaultName = finalName,
+                                            customNewName = customNewName
+                                        )
+                                        if (targetOption == "__AUTO__" || targetOption == "__CUSTOM__") {
+                                            currentGroupId = targetGid
+                                            prefs.edit().putString("last_group_id", targetGid).apply()
                                         }
 
                                         if (existing != null) {
@@ -572,24 +554,15 @@ class MainActivity : ComponentActivity() {
                                         val existing = app.database.subscriptionDao().getAll().firstOrNull { it.id == resolvedId }
                                         val sinceTs = if (onlyNew) System.currentTimeMillis() else null
 
-                                        // 計算目標 PlaylistGroupId
-                                        val targetGid = when (targetOption) {
-                                            "__AUTO__" -> {
-                                                val newGid = "grp_" + UUID.randomUUID().toString().take(8)
-                                                repo.createPlaylistGroup(newGid, finalName)
-                                                currentGroupId = newGid
-                                                prefs.edit().putString("last_group_id", newGid).apply()
-                                                newGid
-                                            }
-                                            "__CUSTOM__" -> {
-                                                val newGid = "grp_" + UUID.randomUUID().toString().take(8)
-                                                val groupName = customNewName?.ifBlank { finalName } ?: finalName
-                                                repo.createPlaylistGroup(newGid, groupName)
-                                                currentGroupId = newGid
-                                                prefs.edit().putString("last_group_id", newGid).apply()
-                                                newGid
-                                            }
-                                            else -> targetOption
+                                        // 統一由 PlayerRepository 解析或建立目標 PlaylistGroupId
+                                        val targetGid = repo.resolveTargetPlaylistGroup(
+                                            targetOption = targetOption,
+                                            defaultName = finalName,
+                                            customNewName = customNewName
+                                        )
+                                        if (targetOption == "__AUTO__" || targetOption == "__CUSTOM__") {
+                                            currentGroupId = targetGid
+                                            prefs.edit().putString("last_group_id", targetGid).apply()
                                         }
 
                                         if (existing != null) {
@@ -682,24 +655,15 @@ class MainActivity : ComponentActivity() {
                                             else -> "YouTube 播放清單 #$cleanPid"
                                         }
 
-                                        // 計算目標 PlaylistGroupId
-                                        val targetGid = when (targetOption) {
-                                            "__AUTO__" -> {
-                                                val newGid = "grp_" + UUID.randomUUID().toString().take(8)
-                                                repo.createPlaylistGroup(newGid, displayName)
-                                                currentGroupId = newGid
-                                                prefs.edit().putString("last_group_id", newGid).apply()
-                                                newGid
-                                            }
-                                            "__CUSTOM__" -> {
-                                                val newGid = "grp_" + UUID.randomUUID().toString().take(8)
-                                                val groupName = customNewName?.ifBlank { displayName } ?: displayName
-                                                repo.createPlaylistGroup(newGid, groupName)
-                                                currentGroupId = newGid
-                                                prefs.edit().putString("last_group_id", newGid).apply()
-                                                newGid
-                                            }
-                                            else -> targetOption
+                                        // 統一由 PlayerRepository 解析或建立目標 PlaylistGroupId
+                                        val targetGid = repo.resolveTargetPlaylistGroup(
+                                            targetOption = targetOption,
+                                            defaultName = displayName,
+                                            customNewName = customNewName
+                                        )
+                                        if (targetOption == "__AUTO__" || targetOption == "__CUSTOM__") {
+                                            currentGroupId = targetGid
+                                            prefs.edit().putString("last_group_id", targetGid).apply()
                                         }
 
                                         val currentItems = repo.getPlaylistItems(targetGid)

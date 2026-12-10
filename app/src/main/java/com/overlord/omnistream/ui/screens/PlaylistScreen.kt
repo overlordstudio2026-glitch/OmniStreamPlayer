@@ -36,6 +36,7 @@ import com.overlord.omnistream.core.cache.ImageCacheManager
 import com.overlord.omnistream.core.model.MediaSourceType
 import com.overlord.omnistream.core.model.PlaylistItem
 import com.overlord.omnistream.data.local.entity.PlaylistGroupEntity
+import com.overlord.omnistream.ui.components.PlaylistGroupPickerDialog
 import com.overlord.omnistream.ui.components.TrackThumbnail
 import com.overlord.omnistream.ui.theme.*
 import kotlinx.coroutines.Dispatchers
@@ -641,79 +642,37 @@ fun PlaylistScreen(
         )
     }
 
-    // 單曲移動至其他清單 Dialog
+    // 單曲移動至其他清單 Dialog（共用統一可捲動元件）
     if (showMoveItemDialog) {
-        val otherGroups = groups.filter { it.id != selectedGroupId }
-        AlertDialog(
-            onDismissRequest = { showMoveItemDialog = false },
-            title = { Text("移動曲目至其他清單", color = TextPrimary) },
-            text = {
-                Column {
-                    Text("曲目：$targetMoveItemTitle", color = TextSecondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(modifier = Modifier.height(10.dp))
-                    if (otherGroups.isEmpty()) {
-                        Text("目前沒有其他播放清單，請先至頂部建立新清單！", color = TextSecondary, fontSize = 12.sp)
-                    } else {
-                        otherGroups.forEach { g ->
-                            TextButton(
-                                onClick = {
-                                    onMoveItemToGroup(targetMoveItemId, g.id)
-                                    showMoveItemDialog = false
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("📁 " + g.name, color = CyanAccent, fontSize = 14.sp)
-                            }
-                        }
-                    }
-                }
+        PlaylistGroupPickerDialog(
+            title = "移動曲目至其他清單",
+            subtitle = "曲目：$targetMoveItemTitle",
+            groups = groups,
+            excludedGroupId = selectedGroupId,
+            emptyMessage = "目前沒有其他播放清單，請先至頂部建立新清單！",
+            onSelectGroup = { g ->
+                onMoveItemToGroup(targetMoveItemId, g.id)
+                showMoveItemDialog = false
             },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { showMoveItemDialog = false }) {
-                    Text("取消", color = TextSecondary)
-                }
-            },
-            containerColor = CardDark
+            onDismiss = { showMoveItemDialog = false }
         )
     }
 
-    // 批量移動至其他清單 Dialog
+    // 批量移動至其他清單 Dialog（共用統一可捲動元件）
     if (showBatchMoveDialog) {
-        val otherGroups = groups.filter { it.id != selectedGroupId }
-        AlertDialog(
-            onDismissRequest = { showBatchMoveDialog = false },
-            title = { Text("批量移動 ${selectedItemIds.size} 首曲目", color = TextPrimary) },
-            text = {
-                Column {
-                    Text("選擇目標播放清單：", color = TextSecondary, fontSize = 13.sp)
-                    Spacer(modifier = Modifier.height(10.dp))
-                    if (otherGroups.isEmpty()) {
-                        Text("目前沒有其他播放清單，請先至頂部建立新清單！", color = TextSecondary, fontSize = 12.sp)
-                    } else {
-                        otherGroups.forEach { g ->
-                            TextButton(
-                                onClick = {
-                                    onBatchMoveItemsToGroup(selectedItemIds.toList(), g.id)
-                                    selectedItemIds.clear()
-                                    isBatchMode = false
-                                    showBatchMoveDialog = false
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("📁 " + g.name, color = CyanAccent, fontSize = 14.sp)
-                            }
-                        }
-                    }
-                }
+        PlaylistGroupPickerDialog(
+            title = "批量移動 ${selectedItemIds.size} 首曲目",
+            subtitle = "選擇目標播放清單：",
+            groups = groups,
+            excludedGroupId = selectedGroupId,
+            emptyMessage = "目前沒有其他播放清單，請先至頂部建立新清單！",
+            onSelectGroup = { g ->
+                onBatchMoveItemsToGroup(selectedItemIds.toList(), g.id)
+                selectedItemIds.clear()
+                isBatchMode = false
+                showBatchMoveDialog = false
             },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { showBatchMoveDialog = false }) {
-                    Text("取消", color = TextSecondary)
-                }
-            },
-            containerColor = CardDark
+            onDismiss = { showBatchMoveDialog = false }
         )
     }
 

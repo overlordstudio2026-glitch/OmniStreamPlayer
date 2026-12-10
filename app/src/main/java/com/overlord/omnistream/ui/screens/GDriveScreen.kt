@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.overlord.omnistream.data.local.entity.PlaylistGroupEntity
 import com.overlord.omnistream.data.local.entity.SubscriptionEntity
+import com.overlord.omnistream.ui.components.PlaylistGroupPickerDialog
 import com.overlord.omnistream.ui.theme.*
 
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -503,35 +504,19 @@ fun GDriveScreen(
             )
         }
 
-        // 變更資料夾綁定播放清單 Dialog
+        // 變更資料夾綁定播放清單 Dialog（共用統一可捲動元件）
         if (showChangeGroupDialog) {
-            AlertDialog(
-                onDismissRequest = { showChangeGroupDialog = false },
-                title = { Text("變更「$changeGroupFolderName」收納清單", color = TextPrimary) },
-                text = {
-                    Column {
-                        Text("選擇後，後續同步的音訊將自動存入所選播放清單：", color = TextSecondary, fontSize = 13.sp)
-                        Spacer(modifier = Modifier.height(10.dp))
-                        groups.forEach { group ->
-                            TextButton(
-                                onClick = {
-                                    onChangeTargetGroup?.invoke(changeGroupFolderId, group.id)
-                                    showChangeGroupDialog = false
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("📁 " + group.name, color = CyanAccent, fontSize = 14.sp)
-                            }
-                        }
-                    }
+            val currentTargetGroupId = subscriptions.firstOrNull { it.id == changeGroupFolderId }?.targetPlaylistGroupId
+            PlaylistGroupPickerDialog(
+                title = "變更「$changeGroupFolderName」收納清單",
+                subtitle = "選擇後，後續同步的音訊將自動存入所選播放清單：",
+                groups = groups,
+                selectedGroupId = currentTargetGroupId,
+                onSelectGroup = { group ->
+                    onChangeTargetGroup?.invoke(changeGroupFolderId, group.id)
+                    showChangeGroupDialog = false
                 },
-                confirmButton = {},
-                dismissButton = {
-                    TextButton(onClick = { showChangeGroupDialog = false }) {
-                        Text("取消", color = TextSecondary)
-                    }
-                },
-                containerColor = CardDark
+                onDismiss = { showChangeGroupDialog = false }
             )
         }
     }
