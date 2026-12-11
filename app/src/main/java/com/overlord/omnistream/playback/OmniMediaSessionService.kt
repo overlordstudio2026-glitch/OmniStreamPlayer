@@ -50,6 +50,8 @@ class OmniMediaSessionService : MediaSessionService() {
     private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
     private var progressTrackerJob: Job? = null
     private var lastProgressSaveTime = 0L
+    private var lastFailedYtRecoveryId: String? = null
+    private var lastFailedYtRecoveryTime = 0L
 
     // 螢幕關閉時防止 CPU 深度休眠與 Wi-Fi 降頻的喚醒鎖
     private var wakeLock: PowerManager.WakeLock? = null
@@ -151,9 +153,9 @@ class OmniMediaSessionService : MediaSessionService() {
             registerReceiver(becomingNoisyReceiver, filter)
         }
 
-        // 1. 配置相容 User-Agent 與快取 DataSource
+        // 1. 配置相容 User-Agent 與快取 DataSource（與 NewPipeExtractor WEB 串流協議對齊）
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("com.google.android.youtube/21.26.364 (Linux; U; Android 11)")
+            .setUserAgent(com.overlord.omnistream.data.youtube.YouTubeAudioExtractor.DEFAULT_BROWSER_UA)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(15000)
@@ -315,6 +317,19 @@ class OmniMediaSessionService : MediaSessionService() {
                 val currentId = currentItem.mediaId
 
                 if (currentId.startsWith("yt_")) {
+                    val now = System.currentTimeMillis()
+                    if (lastFailedYtRecoveryId == currentId && now - lastFailedYtRecoveryTime < 15_000L) {
+                        android.util.Log.w("OmniSessionService", "Skipping repeated recovery failure for $currentId")
+                        if (exoPlayer.hasNextMediaItem()) {
+                            exoPlayer.seekToNextMediaItem()
+                            exoPlayer.prepare()
+                            exoPlayer.play()
+                        }
+                        return
+                    }
+                    lastFailedYtRecoveryId = currentId
+                    lastFailedYtRecoveryTime = now
+
                     wakeLock?.acquire(60 * 1000L)
                     serviceScope.launch(Dispatchers.IO) {
                         val vid = com.overlord.omnistream.data.youtube.YouTubeAudioExtractor.extractVideoId(currentId)
@@ -372,21 +387,10 @@ class OmniMediaSessionService : MediaSessionService() {
     }
 
     /**
-     * 檢查網址是否為 YouTube 網頁網址、空白、或即將過期的 googlevideo 直鏈
+     * 檢查網址是否為 YouTube 網頁網址、空白、或即將過期的 googlevideo 直鏈（共用單一來源規則）
      */
     private fun isYouTubeUrlExpiredOrUnresolved(uri: String): Boolean {
-        if (uri.isBlank() || uri.contains("youtube.com/watch")) return true
-        if (uri.contains("googlevideo.com") && uri.contains("expire=")) {
-            val expireMatch = "expire=(\\d+)".toRegex().find(uri)
-            if (expireMatch != null) {
-                val expireSec = expireMatch.groupValues[1].toLongOrNull() ?: 0L
-                val currentSec = System.currentTimeMillis() / 1000L
-                if (expireSec <= currentSec + 300) {
-                    return true
-                }
-            }
-        }
-        return false
+        return com.overlord.omnistream.data.youtube.YouTubeAudioExtractor.isUrlExpiredOrUnresolved(uri)
     }
 
     /**

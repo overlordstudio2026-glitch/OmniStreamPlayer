@@ -306,17 +306,23 @@ class MainActivity : ComponentActivity() {
                                         return@PlaylistScreen
                                     }
 
-                                    // 2. 若為不同曲目，且為 YouTube 需動態更新音訊 URL
-                                    if (clicked.mediaUri.contains("youtube.com/watch") || clicked.mediaUri.isBlank()) {
+                                    // 2. 若為不同曲目，且為 YouTube 尚未解析或直鏈已過期 -> 動態重新提取最新串流 URL
+                                    val needsYtRefresh = clicked.id.startsWith("yt_") &&
+                                        com.overlord.omnistream.data.youtube.YouTubeAudioExtractor.isUrlExpiredOrUnresolved(clicked.mediaUri)
+                                    if (needsYtRefresh || clicked.mediaUri.contains("youtube.com/watch") || clicked.mediaUri.isBlank()) {
                                         lifecycleScope.launch(Dispatchers.IO) {
                                             val vid = com.overlord.omnistream.data.youtube.YouTubeAudioExtractor.extractVideoId(clicked.id.ifBlank { clicked.mediaUri })
                                             val mediaInfo = repo.ytAudioExtractor.extractMediaInfo(vid)
                                             val freshUrl = mediaInfo?.audioUrl
                                             if (freshUrl != null) {
                                                 repo.updateItemMediaUri(clicked.id, freshUrl)
+                                                if (mediaInfo.durationMs > 0L) {
+                                                    repo.updateItemDuration(clicked.id, mediaInfo.durationMs)
+                                                }
                                                 val updatedList = playlist.toMutableList()
                                                 updatedList[index] = clicked.copy(
                                                     mediaUri = freshUrl,
+                                                    durationMs = if (mediaInfo.durationMs > 0L) mediaInfo.durationMs else clicked.durationMs,
                                                     title = if (clicked.title.startsWith("YouTube 播放清單 #") || clicked.title.isBlank()) mediaInfo.title else clicked.title,
                                                     artist = if (clicked.artist == "YouTube 播放清單") mediaInfo.author else clicked.artist
                                                 )
@@ -325,7 +331,7 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             } else {
                                                 withContext(Dispatchers.Main) {
-                                                    playbackController.playItemAtIndex(playlist, index)
+                                                    Toast.makeText(this@MainActivity, "無法解析此 YouTube 音訊，請稍後再試", Toast.LENGTH_SHORT).show()
                                                 }
                                             }
                                         }

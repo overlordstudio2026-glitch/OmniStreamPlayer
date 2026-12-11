@@ -9,13 +9,17 @@ import com.overlord.omnistream.data.local.entity.PlaylistGroupEntity
 import com.overlord.omnistream.data.local.entity.PlaylistItemEntity
 import com.overlord.omnistream.data.lyrics.LyricsManager
 import com.overlord.omnistream.data.repository.PlayerRepository
+import com.overlord.omnistream.data.youtube.YouTubeAudioExtractor
 import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.*
 import org.junit.Test
+import org.schabi.newpipe.extractor.downloader.Request as NpRequest
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.nio.charset.Charset
 
 class LyricsAndDriveSyncTest {
@@ -729,5 +733,59 @@ class LyricsAndDriveSyncTest {
 
         val fallbackDeleted = PlayerRepository.resolveGroupTargetDecision("grp_deleted", "ignored", null, existing)
         assertEquals("default", fallbackDeleted.existingGroupId)
+    }
+
+    @Test
+    fun testYouTubeUrlExpiryDetectionAndNewPipeDownloader() {
+        val nowSec = 2_000_000_000L
+        assertTrue(YouTubeAudioExtractor.isUrlExpiredOrUnresolved("", nowSec))
+        assertTrue(YouTubeAudioExtractor.isUrlExpiredOrUnresolved("https://www.youtube.com/watch?v=dQw4w9WgXcQ", nowSec))
+        assertTrue(YouTubeAudioExtractor.isUrlExpiredOrUnresolved("https://youtu.be/dQw4w9WgXcQ", nowSec))
+        // 已過期或剩餘不到 5 分鐘的 googlevideo 直鏈必須判定為過期
+        assertTrue(
+            YouTubeAudioExtractor.isUrlExpiredOrUnresolved(
+                "https://rr1---sn.googlevideo.com/videoplayback?expire=${nowSec - 10}&itag=140",
+                nowSec
+            )
+        )
+        assertTrue(
+            YouTubeAudioExtractor.isUrlExpiredOrUnresolved(
+                "https://rr1---sn.googlevideo.com/videoplayback?expire=${nowSec + 120}&itag=140",
+                nowSec
+            )
+        )
+        // 尚餘 1 小時的 googlevideo 直鏈應判定有效
+        assertFalse(
+            YouTubeAudioExtractor.isUrlExpiredOrUnresolved(
+                "https://rr1---sn.googlevideo.com/videoplayback?expire=${nowSec + 3600}&itag=140",
+                nowSec
+            )
+        )
+
+        // 驗證 NewPipeOkHttpDownloader 與 NewPipeExtractor Request/Response 介接正確
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))
+            server.enqueue(MockResponse().setResponseCode(429).setBody("Too Many Requests"))
+
+            val downloader = YouTubeAudioExtractor.NewPipeOkHttpDownloader(OkHttpClient())
+            val req = NpRequest.Builder()
+                .get(server.url("/test").toString())
+                .build()
+            val resp = downloader.execute(req)
+            assertEquals(200, resp.responseCode())
+            assertEquals("{\"ok\":true}", resp.responseBody())
+
+            var caughtRecaptcha = false
+            try {
+                downloader.execute(NpRequest.Builder().get(server.url("/rate_limit").toString()).build())
+            } catch (_: ReCaptchaException) {
+                caughtRecaptcha = true
+            }
+            assertTrue(caughtRecaptcha)
+        } finally {
+            server.shutdown()
+        }
     }
 }

@@ -31,8 +31,8 @@ android {
         applicationId = "com.overlord.omnistream.v3"
         minSdk = 26
         targetSdk = 34
-        versionCode = 202612100
-        versionName = "20261210_1315"
+        versionCode = 202612110
+        versionName = "20261211_1725"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -54,6 +54,7 @@ android {
         }
     }
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -114,6 +115,10 @@ dependencies {
     // Coroutines & OkHttp
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // YouTube Stream Extraction (NewPipeExtractor v0.27.1: 含完整 JS 簽章解密與最新 Innertube 協議)
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.2")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
 
     // JSON parsing
     implementation("org.json:json:20231013")
