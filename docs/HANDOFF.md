@@ -12,7 +12,11 @@
   - **APK SHA-256**：`A3AF08661B95AD8C0E7C2A4B3517E8E6B8EEA80EC928DB7CB0AE089E741B7B24`
   - **簽章公鑰指紋**：SHA-1 `F8:53:60:72:9F:D6:66:00:46:12:A1:52:CE:D4:BA:A5:D0:80:F9:C8`（與前版相同，支援免移除原位覆蓋更新）
   - **本機落地**：`D_PRO_OmniStream_20261229_1145.apk`、`OmniStream_20261229_1145.apk`、`app-debug.apk`
-  - **Google Drive 同步（G-09）**：三檔皆回傳 `LOCAL_ACCEPTED` 並於 `H:\我的雲端硬碟\00_overlordstudio\D_PRO\OmniStreamPlayer\` 完成 SHA-256 一致性核對；因本環境無獨立雲端 Drive API 讀回外掛，伺服器端 provider readback 與手機直鏈仍標註「待實機/雲端確認」。
+  - **Google Drive 雲端交付驗證（S8 完整三證齊備）**：
+    - 透過公司 `G-09`（`sync_deliverable_to_drive.py`）同步後，已於 `2026-12-29T03:56:57Z` 執行官方伺服器端回讀工具 `D_SYS/Google-Cloud/tools/verify_backup_probe.mjs` 實測下載比對完成（收據：`D_SYS/Google-Cloud/receipts/omnistream-apk-provider_20261229_1145.json`，`status: verified`、`company_owned: true`、`content_match: true`、`owner: overlordstudio2026@gmail.com`，祖先鏈命中 `11ci9Y2ReX6WMHFyjFkmwbWxYTNJZKYUa`）。
+    - `D_PRO_OmniStream_20261229_1145.apk`（File ID `1IIYa7tHrBWmshex6T_BNac0tB_fKBodh`）：`https://drive.google.com/file/d/1IIYa7tHrBWmshex6T_BNac0tB_fKBodh/view`
+    - `OmniStream_20261229_1145.apk`（File ID `1IA_y3tEV0gry3fo_cMi8GkFiHTaQ_wB_`）：`https://drive.google.com/file/d/1IA_y3tEV0gry3fo_cMi8GkFiHTaQ_wB_/view`
+    - 雲端資料夾（`00_overlordstudio/D_PRO/OmniStreamPlayer`，Folder ID `1CJUnQK6aFEvdYL9edac0sx6NH4yNYKdx`）：`https://drive.google.com/drive/folders/1CJUnQK6aFEvdYL9edac0sx6NH4yNYKdx`
 - **上一版已交付 APK**：`20261211_1725`（`versionCode = 202612110`，Commit `85259b8`）
 
 ---
