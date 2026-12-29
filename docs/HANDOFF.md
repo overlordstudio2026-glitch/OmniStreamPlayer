@@ -7,7 +7,12 @@
 
 ## 目前版本狀態
 
-- **最新原始碼版本**：`20261229_1145`（`versionCode = 202612291`，待本輪 CI 建置與單元測試驗證）
+- **最新交付版本**：`20261229_1145`（`versionCode = 202612291`，main Commit `0d010da`，`apk-export` Commit `543bd93`，CI Run `52443407140`）
+  - **APK 大小**：`23,354,019 bytes`
+  - **APK SHA-256**：`A3AF08661B95AD8C0E7C2A4B3517E8E6B8EEA80EC928DB7CB0AE089E741B7B24`
+  - **簽章公鑰指紋**：SHA-1 `F8:53:60:72:9F:D6:66:00:46:12:A1:52:CE:D4:BA:A5:D0:80:F9:C8`（與前版相同，支援免移除原位覆蓋更新）
+  - **本機落地**：`D_PRO_OmniStream_20261229_1145.apk`、`OmniStream_20261229_1145.apk`、`app-debug.apk`
+  - **Google Drive 同步（G-09）**：三檔皆回傳 `LOCAL_ACCEPTED` 並於 `H:\我的雲端硬碟\00_overlordstudio\D_PRO\OmniStreamPlayer\` 完成 SHA-256 一致性核對；因本環境無獨立雲端 Drive API 讀回外掛，伺服器端 provider readback 與手機直鏈仍標註「待實機/雲端確認」。
 - **上一版已交付 APK**：`20261211_1725`（`versionCode = 202612110`，Commit `85259b8`）
 
 ---
@@ -25,8 +30,9 @@
   - 節省每次加入雲端資料夾都要先開啟 Google Drive 找資料夾、複製 ID、貼回 App 的繁瑣步驟，並支援私人資料夾直接播放。
   - Bryant 實測反映舊版曲目間淡入淡出效果不佳，改為上一首尾段已無聲音時直接切掉接下一首。
 - **怎麼驗證**：
-  - GitHub Actions `gradle testDebugUnitTest` 與 `gradle assembleDebug`（待本輪推上 `main` 驗證）
-  - `python scripts/check_docs.py`（待本輪實測擋下與放行）
+  - GitHub Actions Run [`52443407140`](https://github.com/overlordstudio2026-glitch/OmniStreamPlayer/actions/runs/52443407140)：`gradle testDebugUnitTest` **48 / 48 PASS（0 failures, 0 ignored；含新增 `DriveAuthAndSilenceCutTest` 11 / 11 PASS）**，`gradle assembleDebug` 成功並匯出至 `apk-export` (`543bd93`)。
+  - S7 APK 靜態二進位驗證：17 個 DEX 確認含 `GoogleDriveAuthManager`、`TrailingSilenceDetector`、`TrailingSilenceAudioProcessor`、`DriveFolderBrowserDialogKt`，且已完全移除 `CrossfadeManager`；17 個自訂品牌 `ic_launcher` 資源齊全；零 keystore/db/env 外洩；公鑰指紋與前版完全一致。
+  - `python scripts/check_docs.py` 實測程式碼較新時擋下（exit 1），更新 `docs/HANDOFF.md` 後放行（exit 0），並已啟用 `.githooks/pre-commit`。
 
 ### 2026-12-11 — `20261211_1725`（Commit `85259b8`）
 - 整合 `NewPipeExtractor v0.27.1` 與統一 `isUrlExpiredOrUnresolved` 修復 YouTube 播放、加入 `onPlayerError` 15 秒防迴圈保護。
@@ -35,8 +41,8 @@
 
 ## 已實測（自動化）與未實測（實機）
 
-- **已自動化驗證（待 CI 完成後回填 Run ID 與結果）**：
-  - JVM 單元測試：`LyricsAndDriveSyncTest`、`DriveAuthAndSilenceCutTest`（覆蓋 Drive 瀏覽分頁／搜尋跳脫／401 自動續期／Bearer 限域防外洩、尾段無聲偵測雙段門檻／中段停頓不誤切／前奏不誤切／Float 與 16-bit ByteBuffer 零修改）。
+- **已自動化驗證（CI Run `52443407140`，2026-12-29）**：
+  - 全套 8 個 JVM 測試類別共 **48 項測試全數通過（0 失敗、0 略過）**，其中新增 `DriveAuthAndSilenceCutTest` **11 項全數通過**（覆蓋 Drive 瀏覽分頁／搜尋跳脫／401 自動續期／Bearer 限域防外洩、尾段無聲偵測雙段門檻／中段停頓不誤切／前奏不誤切／Float 與 16-bit ByteBuffer 零修改）。
 - **未實測（需 Bryant 實機安裝驗證）**：
   1. 於 Google Cloud Console（`Overlord-OS` 專案）建立獨立 Android OAuth 2.0 用戶端（套件 `com.overlord.omnistream.v3`、SHA-1 `F8:53:60:72:9F:D6:66:00:46:12:A1:52:CE:D4:BA:A5:D0:80:F9:C8`、確認啟用 Google Drive API）後，實機點擊「登入 Google 帳號」完成授權。
   2. 於內建瀏覽器實測「我的雲端硬碟」逐層瀏覽、「與我共用」與「搜尋資料夾」，直接加入私人資料夾並確認音訊／歌詞／封面播放正常。
