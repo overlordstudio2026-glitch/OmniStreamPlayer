@@ -38,6 +38,7 @@
   - `screens/PlayerScreen.kt`、`screens/PlaylistScreen.kt`、`screens/YouTubeScreen.kt`。
 - `app/src/test/java/com/overlord/omnistream/`：`LyricsAndDriveSyncTest.kt`、`DriveAuthAndSilenceCutTest.kt`（JVM 單元測試，由 GitHub Actions 嚴格把關，失敗即擋 APK 建置）。
 - `scripts/check_docs.py`：軟體文件同步檢查工具。
+- `scripts/deliver_apk.py`：一條龍 Fail-Closed APK 交付工具（提取 `apk-export` → 三檔名落地 → S7 憑證/圖示/SHA-256 檢核 → `G-09` 同步固定位置 → `verify_backup_probe.mjs` 伺服器回讀 → 輸出手機可下載連結）。
 
 ## 開發、測試與交付規矩
 
@@ -49,8 +50,9 @@
 3. **版本號與 CI 建置**：
    - 每次產出新 APK 必須遞增 `app/build.gradle.kts` 的 `versionCode` 並將 `versionName` 更新為台北時間 `YYYYMMDD_HHMM`。
    - 本機無 Android SDK，推上 GitHub `main` 後由 `.github/workflows/build-apk.yml` 執行 `gradle testDebugUnitTest`（全數通過才建置）與 `gradle assembleDebug`，並匯出至 `apk-export` 分支。
-4. **交付命名與雲端雙軌同步**：
-   - 產出 APK 須同步落地本機與 Google Drive（`H:\我的雲端硬碟\00_overlordstudio\D_PRO\OmniStreamPlayer\`，依公司共用交付機制驗證連結與 SHA-256），採 `D_PRO_OmniStream_YYYYMMDD_HHMM.apk`、`OmniStream_YYYYMMDD_HHMM.apk`、`app-debug.apk` 三檔名規範。
+4. **交付命名、雲端同步與伺服器回讀（S8 強制門禁）**：
+   - CI 編譯通過後，一律執行 `python scripts/deliver_apk.py`，固定落地於本機與公司 Google 雲端 `00_overlordstudio/D_PRO/OmniStreamPlayer/`（Folder ID `1CJUnQK6aFEvdYL9edac0sx6NH4yNYKdx`），採 `D_PRO_OmniStream_YYYYMMDD_HHMM.apk`、`OmniStream_YYYYMMDD_HHMM.apk`、`app-debug.apk` 三檔名規範。
+   - **禁止只看本機 DriveFS `LOCAL_ACCEPTED` 就宣稱上傳完成**：必須等 `deliver_apk.py` 透過 `D_SYS/Google-Cloud/tools/verify_backup_probe.mjs` 完成 Google 伺服器端回讀（`status: verified`）並取得可點擊下載連結後，才可向 Bryant 回報交付完成。
 5. **文件同步**：
    - 每次修改程式碼都必須在同一任務更新 `docs/HANDOFF.md`，並執行 `python scripts/check_docs.py` 確認通過（回傳 exit code `0`）。
 

@@ -29,7 +29,7 @@
   2. **內建雲端資料夾瀏覽器（`DriveFolderBrowserDialog.kt`、`GoogleDriveService.kt`、`GDriveScreen.kt`、`MainActivity.kt`）**：新增「我的雲端硬碟（逐層瀏覽與麵包屑返回）」、「與我共用」、「搜尋資料夾」三大分頁，一鍵加入並自選目標播放清單（共用 `PlaylistGroupPickerDialog`），免手動開雲端硬碟複製資料夾 ID；舊版「手動貼公開連結／ID」保留並預設收合於下方當備援。
   3. **全鏈路私人雲端串流接通（`OmniStreamApp.kt`、`OmniMediaSessionService.kt`、`ImageCacheManager.kt`、`LyricsManager.kt`、`DriveFolderSyncWorker.kt`、`PlayerScreen.kt`）**：ExoPlayer 改用 `OkHttpDataSource` 搭配共用限域認證 `OkHttpClient`，Coil 縮圖、字幕下載與背景 4 小時同步全部支援 Bearer Token 與 401 靜默續期。
   4. **移除淡入淡出，改為尾段無聲自動切歌（新增 `TrailingSilenceDetector.kt`、`TrailingSilenceAudioProcessor.kt`，移除 `CrossfadeManager.kt`）**：歌曲全程維持 100% 原始音量，透過無損 pass-through `BaseAudioProcessor` 偵測尾段持續無聲（剩餘 <=12 秒滿 1.4 秒、剩餘 12~30 秒滿 2.5 秒；RMS <= -45 dBFS 且 Peak <= -37 dBFS）時立即俐落切接下一首（單曲循環則直接重頭接播），不誤切中段停頓與靜音前奏。
-  5. **單元測試與文件同步 SOP 補齊**：新增 `DriveAuthAndSilenceCutTest.kt`，並補齊 `AGENTS.md`、`CLAUDE.md`、`docs/HANDOFF.md`、`scripts/check_docs.py` 與更新 `README.md`。
+  5. **單元測試、文件同步與一條龍交付工具補齊**：新增 `DriveAuthAndSilenceCutTest.kt`，補齊 `AGENTS.md`、`CLAUDE.md`、`docs/HANDOFF.md`、`scripts/check_docs.py`、`.githooks/pre-commit`，並新增 `scripts/deliver_apk.py` 將「提取 `apk-export` → S7 驗證 → `G-09` 固定位置同步 → `verify_backup_probe.mjs` 伺服器端回讀 → 產出手機下載連結」收斂成單一 Fail-Closed 指令。
 - **為什麼**：
   - 節省每次加入雲端資料夾都要先開啟 Google Drive 找資料夾、複製 ID、貼回 App 的繁瑣步驟，並支援私人資料夾直接播放。
   - Bryant 實測反映舊版曲目間淡入淡出效果不佳，改為上一首尾段已無聲音時直接切掉接下一首。
