@@ -7,7 +7,7 @@
 
 ## 目前版本狀態
 
-- **最新原始碼版本**：`20261229_1140`（`versionCode = 202612290`，待本輪 CI 建置與單元測試驗證）
+- **最新原始碼版本**：`20261229_1145`（`versionCode = 202612291`，待本輪 CI 建置與單元測試驗證）
 - **上一版已交付 APK**：`20261211_1725`（`versionCode = 202612110`，Commit `85259b8`）
 
 ---
@@ -16,7 +16,7 @@
 
 ### 2026-12-29 — Google 帳號直連選資料夾 + 尾段無聲自動切歌（移除淡入淡出）
 - **改了什麼**：
-  1. **Google 帳號登入與授權管理（`GoogleDriveAuthManager.kt`）**：導入 `play-services-auth:21.3.0`（現代 Google Identity Services `AuthorizationClient`），申請 `drive.readonly` 唯讀權限，支援前景登入、登出撤銷、App 啟動靜默續期與 HTTP 401 自動 `clearToken` 重試；不寫入任何 Token 至備份檔，且 OkHttp Bearer 注入嚴格限定 `https://www.googleapis.com/drive/v3/...`。
+  1. **Google 帳號登入與授權管理（`GoogleDriveAuthManager.kt`）**：導入 `play-services-auth:21.5.0`（現代 Google Identity Services `AuthorizationClient`），申請 `drive.readonly` 唯讀權限，支援前景登入、登出撤銷、App 啟動靜默續期與 HTTP 401 自動 `clearToken` 重試；不寫入任何 Token 至備份檔，且 OkHttp Bearer 注入嚴格限定 `https://www.googleapis.com/drive/v3/...`。
   2. **內建雲端資料夾瀏覽器（`DriveFolderBrowserDialog.kt`、`GoogleDriveService.kt`、`GDriveScreen.kt`、`MainActivity.kt`）**：新增「我的雲端硬碟（逐層瀏覽與麵包屑返回）」、「與我共用」、「搜尋資料夾」三大分頁，一鍵加入並自選目標播放清單（共用 `PlaylistGroupPickerDialog`），免手動開雲端硬碟複製資料夾 ID；舊版「手動貼公開連結／ID」保留並預設收合於下方當備援。
   3. **全鏈路私人雲端串流接通（`OmniStreamApp.kt`、`OmniMediaSessionService.kt`、`ImageCacheManager.kt`、`LyricsManager.kt`、`DriveFolderSyncWorker.kt`、`PlayerScreen.kt`）**：ExoPlayer 改用 `OkHttpDataSource` 搭配共用限域認證 `OkHttpClient`，Coil 縮圖、字幕下載與背景 4 小時同步全部支援 Bearer Token 與 401 靜默續期。
   4. **移除淡入淡出，改為尾段無聲自動切歌（新增 `TrailingSilenceDetector.kt`、`TrailingSilenceAudioProcessor.kt`，移除 `CrossfadeManager.kt`）**：歌曲全程維持 100% 原始音量，透過無損 pass-through `BaseAudioProcessor` 偵測尾段持續無聲（剩餘 <=12 秒滿 1.4 秒、剩餘 12~30 秒滿 2.5 秒；RMS <= -45 dBFS 且 Peak <= -37 dBFS）時立即俐落切接下一首（單曲循環則直接重頭接播），不誤切中段停頓與靜音前奏。

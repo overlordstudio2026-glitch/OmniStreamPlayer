@@ -37,7 +37,7 @@
 - **語言與編譯**：Kotlin 1.9.23 / JDK 17 / compileSdk 34 / minSdk 26
 - **介面**：Jetpack Compose (Material 3 + 霸王色 Tactical HUD 暗黑主題)
 - **音訊引擎**：Jetpack Media3 ExoPlayer 1.3.1 (`media3-datasource-okhttp`)
-- **雲端授權**：Google Play Services Auth (`play-services-auth:21.3.0`)
+- **雲端授權**：Google Play Services Auth (`play-services-auth:21.5.0`)
 - **YouTube 解析**：NewPipeExtractor v0.27.1 (+ `desugar_jdk_libs_nio:2.1.2`)
 - **資料庫與背景**：AndroidX Room 2.6.1、WorkManager 2.9.0、Coil 2.6.0、OkHttp 4.12.0
 

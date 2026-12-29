@@ -428,8 +428,9 @@ class LyricsManager(
                 val bytes = resp.body?.bytes()
                 resp.close()
 
-                if (code == 401 && attempt == 0 && isDriveApi && tokenProvider != null) {
-                    val refreshed = runCatching { tokenProvider.invoke(true) }.getOrNull()
+                val provider = tokenProvider
+                if (code == 401 && attempt == 0 && isDriveApi && provider != null) {
+                    val refreshed = runCatching { provider.invoke(true) }.getOrNull()
                     if (!refreshed.isNullOrBlank()) {
                         activeToken = refreshed
                         continue

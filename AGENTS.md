@@ -11,7 +11,7 @@
 - **APK 簽章公鑰指紋**（用於 Google Cloud Console Android OAuth 2.0 用戶端設定）：
   - SHA-1：`F8:53:60:72:9F:D6:66:00:46:12:A1:52:CE:D4:BA:A5:D0:80:F9:C8`
   - SHA-256：`A4:97:34:EF:E5:96:2D:8C:7A:2B:9E:A3:5B:24:95:92:2E:99:8F:AF:C8:A2:00:97:74:2C:14:07:26:56:DE:7C`
-- **技術棧**：Kotlin 1.9.23、Jetpack Compose（Material 3 + Tactical HUD 暗黑主題）、Media3 ExoPlayer 1.3.1（OkHttpDataSource + SimpleCache 512MB）、Room 2.6.1、WorkManager 2.9.0、Coil 2.6.0、NewPipeExtractor v0.27.1、Google Identity Services `play-services-auth:21.3.0`。
+- **技術棧**：Kotlin 1.9.23、Jetpack Compose（Material 3 + Tactical HUD 暗黑主題）、Media3 ExoPlayer 1.3.1（OkHttpDataSource + SimpleCache 512MB）、Room 2.6.1、WorkManager 2.9.0、Coil 2.6.0、NewPipeExtractor v0.27.1、Google Identity Services `play-services-auth:21.5.0`。
 - **遠端 Repo**：`overlordstudio2026-glitch/OmniStreamPlayer`（`main` 為原始碼、`apk-export` 為 CI 產出分支）。
 
 ## 目錄與檔案分工

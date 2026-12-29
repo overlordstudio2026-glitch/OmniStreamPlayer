@@ -31,8 +31,8 @@ android {
         applicationId = "com.overlord.omnistream.v3"
         minSdk = 26
         targetSdk = 34
-        versionCode = 202612290
-        versionName = "20261229_1140"
+        versionCode = 202612291
+        versionName = "20261229_1145"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -117,7 +117,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // Google Identity Services AuthorizationClient (Google Drive 唯讀 OAuth 2.0)
-    implementation("com.google.android.gms:play-services-auth:21.3.0")
+    implementation("com.google.android.gms:play-services-auth:21.5.0")
 
     // YouTube Stream Extraction (NewPipeExtractor v0.27.1: 含完整 JS 簽章解密與最新 Innertube 協議)
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.2")
