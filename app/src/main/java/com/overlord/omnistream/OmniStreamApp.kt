@@ -7,6 +7,7 @@ import coil.ImageLoaderFactory
 import com.overlord.omnistream.core.CrashHandler
 import com.overlord.omnistream.core.cache.ImageCacheManager
 import com.overlord.omnistream.core.cache.MediaCacheManager
+import com.overlord.omnistream.data.gdrive.GoogleDriveAuthManager
 import com.overlord.omnistream.data.local.AppDatabase
 import com.overlord.omnistream.data.lyrics.LyricsManager
 import com.overlord.omnistream.data.repository.PlayerRepository
@@ -15,19 +16,46 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
 class OmniStreamApp : Application(), ImageLoaderFactory {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    override fun newImageLoader(): ImageLoader = ImageCacheManager.getImageLoader(this)
+    override fun newImageLoader(): ImageLoader =
+        ImageCacheManager.getImageLoader(this, authenticatedDriveOkHttpClient)
+
+    val driveAuthManager: GoogleDriveAuthManager by lazy {
+        GoogleDriveAuthManager(this).also { auth ->
+            auth.onTokenChanged = { token ->
+                runCatching { repository.gdriveService.currentAccessToken = token }
+            }
+        }
+    }
+
+    /**
+     * 專為 ExoPlayer 與 Coil 共用的 OkHttpClient：
+     * 僅對 `https://www.googleapis.com/drive/v3/...` 自動注入 Bearer Token 並於 401 時靜默續期，
+     * 絕不對 YouTube 或其他第三方主機附帶 Google 授權標頭。
+     */
+    val authenticatedDriveOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addInterceptor(driveAuthManager.createAuthInterceptor())
+            .authenticator(driveAuthManager.createTokenAuthenticator())
+            .build()
+    }
 
     val database: AppDatabase by lazy {
         AppDatabase.getInstance(this)
     }
 
     val repository: PlayerRepository by lazy {
-        PlayerRepository(this, database, lyricsManager)
+        PlayerRepository(this, database, lyricsManager, driveAuthManager)
     }
 
     val sponsorBlockManager: SponsorBlockManager by lazy {
@@ -35,7 +63,9 @@ class OmniStreamApp : Application(), ImageLoaderFactory {
     }
 
     val lyricsManager: LyricsManager by lazy {
-        LyricsManager()
+        LyricsManager(
+            tokenProvider = { forceRefresh -> driveAuthManager.getAccessToken(forceRefresh) }
+        )
     }
 
     override fun onCreate() {
@@ -52,6 +82,9 @@ class OmniStreamApp : Application(), ImageLoaderFactory {
             MediaCacheManager.init(this)
             appScope.launch {
                 ImageCacheManager.pruneIfNeeded(this@OmniStreamApp)
+            }
+            appScope.launch {
+                runCatching { driveAuthManager.restoreSessionSilently() }
             }
         } catch (t: Throwable) {
             Log.e("OmniStreamApp", "Fatal initialization error during startup", t)

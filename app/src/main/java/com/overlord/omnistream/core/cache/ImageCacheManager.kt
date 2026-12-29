@@ -9,6 +9,7 @@ import coil.memory.MemoryCache
 import com.overlord.omnistream.data.youtube.YouTubeAudioExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import java.io.File
 import java.util.Locale
 
@@ -32,17 +33,17 @@ object ImageCacheManager {
     @Volatile
     private var imageLoader: ImageLoader? = null
 
-    fun getImageLoader(context: Context): ImageLoader {
+    fun getImageLoader(context: Context, okHttpClient: OkHttpClient? = null): ImageLoader {
         return imageLoader ?: synchronized(this) {
-            imageLoader ?: buildImageLoader(context.applicationContext).also {
+            imageLoader ?: buildImageLoader(context.applicationContext, okHttpClient).also {
                 imageLoader = it
             }
         }
     }
 
-    private fun buildImageLoader(appContext: Context): ImageLoader {
+    private fun buildImageLoader(appContext: Context, okHttpClient: OkHttpClient? = null): ImageLoader {
         val cacheDir = File(appContext.cacheDir, CACHE_DIR_NAME)
-        return ImageLoader.Builder(appContext)
+        val builder = ImageLoader.Builder(appContext)
             .memoryCache {
                 MemoryCache.Builder(appContext)
                     .maxSizePercent(MAX_MEMORY_PERCENT)
@@ -56,7 +57,10 @@ object ImageCacheManager {
             }
             .respectCacheHeaders(false) // 忽略 YouTube CDN 短時效標頭，充分利用本機 50MB LRU
             .crossfade(120)
-            .build()
+        if (okHttpClient != null) {
+            builder.okHttpClient(okHttpClient)
+        }
+        return builder.build()
     }
 
     /**

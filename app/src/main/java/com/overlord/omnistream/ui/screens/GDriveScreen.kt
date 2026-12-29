@@ -7,29 +7,36 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.overlord.omnistream.data.gdrive.DriveAccountState
+import com.overlord.omnistream.data.gdrive.GoogleDriveService.DriveBrowseMode
+import com.overlord.omnistream.data.gdrive.GoogleDriveService.DriveBrowseResult
 import com.overlord.omnistream.data.local.entity.PlaylistGroupEntity
 import com.overlord.omnistream.data.local.entity.SubscriptionEntity
+import com.overlord.omnistream.ui.components.DriveFolderBrowserDialog
 import com.overlord.omnistream.ui.components.PlaylistGroupPickerDialog
 import com.overlord.omnistream.ui.theme.*
-
-import androidx.compose.material.icons.filled.CreateNewFolder
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.runtime.saveable.rememberSaveable
 
 @Composable
 fun GDriveScreen(
@@ -37,6 +44,12 @@ fun GDriveScreen(
     groups: List<PlaylistGroupEntity> = emptyList(),
     currentGroupId: String = "default",
     isSyncing: Boolean,
+    driveAccountState: DriveAccountState = DriveAccountState(),
+    onSignInGoogle: () -> Unit = {},
+    onSignOutGoogle: () -> Unit = {},
+    onBrowseDriveFolders: suspend (mode: DriveBrowseMode, parentFolderId: String, searchQuery: String) -> DriveBrowseResult = { _, _, _ ->
+        DriveBrowseResult(emptyList(), errorMessage = "未初始化瀏覽服務")
+    },
     onAddFolder: (folderIdOrUrl: String, name: String, targetGroupId: String, newGroupName: String?) -> Unit,
     onDeleteFolder: (id: String) -> Unit,
     onRenameFolder: ((id: String, newName: String) -> Unit)? = null,
@@ -54,8 +67,11 @@ fun GDriveScreen(
     var customNewGroupName by remember { mutableStateOf("") }
     var isTargetDropdownExpanded by remember { mutableStateOf(false) }
 
-    // 是否展開新增表單（預設若無資料夾則展開，已有資料夾則收合以優先展示已監控項目）
-    var isAddFormExpanded by rememberSaveable { mutableStateOf(subscriptions.isEmpty()) }
+    // 內建雲端資料夾瀏覽器開關
+    var showFolderBrowser by remember { mutableStateOf(false) }
+
+    // 手動貼連結/ID 表單預設收合（優先呈現 Google 登入 + 直接選取資料夾）
+    var isAddFormExpanded by rememberSaveable { mutableStateOf(false) }
 
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameTargetId by remember { mutableStateOf("") }
@@ -82,12 +98,145 @@ fun GDriveScreen(
                     text = "Google 雲端硬碟自動同步",
                     color = TextPrimary,
                     fontSize = 20.sp,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(bottom = 4.dp)
                 )
             }
 
-            // 新增資料夾 Card (可摺疊/展開)
+            // 主流程 Card：登入 Google 帳號並直接瀏覽選擇雲端資料夾（免手動複製貼上 ID）
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CardDark),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        if (driveAccountState.isSignedIn) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AccountCircle,
+                                    contentDescription = null,
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = driveAccountState.displayName?.takeIf { it.isNotBlank() } ?: "已連結 Google 帳號",
+                                        color = TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (!driveAccountState.email.isNullOrBlank()) {
+                                        Text(
+                                            text = driveAccountState.email,
+                                            color = CyanAccent.copy(alpha = 0.85f),
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    onClick = onSignOutGoogle,
+                                    enabled = !driveAccountState.isBusy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Logout,
+                                        contentDescription = "登出",
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("登出", color = TextSecondary, fontSize = 12.sp)
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Button(
+                                onClick = { showFolderBrowser = true },
+                                enabled = !driveAccountState.isBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = null,
+                                    tint = BgDark,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "瀏覽並加入雲端資料夾",
+                                    color = BgDark,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AccountCircle,
+                                    contentDescription = null,
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "登入 Google 帳號直接選資料夾（推薦）",
+                                    color = CyanAccent,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "登入後免開雲端硬碟複製 ID，直接瀏覽「我的雲端硬碟」、「與我共用」與搜尋資料夾，一鍵加入並支援私人資料夾背景播放。",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = onSignInGoogle,
+                                enabled = !driveAccountState.isBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (driveAccountState.isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        color = BgDark,
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("正在連接 Google...", color = BgDark, fontWeight = FontWeight.Bold)
+                                } else {
+                                    Text("登入 Google 帳號", color = BgDark, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        if (!driveAccountState.lastError.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "⚠️ ${driveAccountState.lastError}",
+                                color = AmberAccent,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 備援 Card：手動貼公開資料夾連結或 ID (可摺疊/展開)
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = CardDark),
@@ -108,15 +257,15 @@ fun GDriveScreen(
                                 Icon(
                                     imageVector = if (isAddFormExpanded) Icons.Default.FolderOpen else Icons.Default.CreateNewFolder,
                                     contentDescription = null,
-                                    tint = CyanAccent,
-                                    modifier = Modifier.size(20.dp)
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (isAddFormExpanded) "監控雲端資料夾 (公開連結/ID 皆可)" else "➕ 新增監控雲端資料夾 (點擊展開)",
-                                    color = CyanAccent,
-                                    fontSize = 15.sp,
-                                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold
+                                    text = if (isAddFormExpanded) "手動貼上公開資料夾連結 / ID（免登入備援）" else "🔗 備援：手動貼上公開資料夾連結 / ID（點擊展開）",
+                                    color = TextSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
                             IconButton(
@@ -126,7 +275,7 @@ fun GDriveScreen(
                                 Icon(
                                     imageVector = if (isAddFormExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                                     contentDescription = if (isAddFormExpanded) "收合表單" else "展開表單",
-                                    tint = CyanAccent
+                                    tint = TextSecondary
                                 )
                             }
                         }
@@ -317,7 +466,11 @@ fun GDriveScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "尚未加入任何雲端資料夾\n點擊上方「➕ 新增監控雲端資料夾」貼上連結即可連續播放資料夾音訊",
+                            text = if (driveAccountState.isSignedIn) {
+                                "尚未加入任何雲端資料夾\n點擊上方「瀏覽並加入雲端資料夾」直接挑選要播放的資料夾"
+                            } else {
+                                "尚未加入任何雲端資料夾\n請點擊上方「登入 Google 帳號」直接瀏覽選取，或展開備援手動貼上公開連結"
+                            },
                             color = TextSecondary,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             fontSize = 13.sp
@@ -517,6 +670,31 @@ fun GDriveScreen(
                     showChangeGroupDialog = false
                 },
                 onDismiss = { showChangeGroupDialog = false }
+            )
+        }
+
+        // 內建 Google 雲端資料夾瀏覽器 Dialog
+        if (showFolderBrowser) {
+            val accountLabel = buildString {
+                val name = driveAccountState.displayName?.takeIf { it.isNotBlank() }
+                val email = driveAccountState.email?.takeIf { it.isNotBlank() }
+                when {
+                    name != null && email != null -> append("$name ($email)")
+                    email != null -> append(email)
+                    name != null -> append(name)
+                    else -> append("Google 雲端硬碟")
+                }
+            }
+            DriveFolderBrowserDialog(
+                accountLabel = accountLabel,
+                groups = groups,
+                subscribedFolderIds = subscriptions.map { it.id }.toSet(),
+                onBrowse = onBrowseDriveFolders,
+                onSelectFolder = { folderId, folderName, targetOpt, customName ->
+                    onAddFolder(folderId, folderName, targetOpt, customName)
+                },
+                onRequestReauth = onSignInGoogle,
+                onDismiss = { showFolderBrowser = false }
             )
         }
     }

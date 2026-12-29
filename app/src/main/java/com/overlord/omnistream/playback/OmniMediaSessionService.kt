@@ -22,8 +22,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -46,7 +49,7 @@ class OmniMediaSessionService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private lateinit var exoPlayer: ExoPlayer
-    private lateinit var crossfadeManager: CrossfadeManager
+    private lateinit var trailingSilenceAudioProcessor: TrailingSilenceAudioProcessor
     private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
     private var progressTrackerJob: Job? = null
     private var lastProgressSaveTime = 0L
@@ -153,20 +156,38 @@ class OmniMediaSessionService : MediaSessionService() {
             registerReceiver(becomingNoisyReceiver, filter)
         }
 
-        // 1. 配置相容 User-Agent 與快取 DataSource（與 NewPipeExtractor WEB 串流協議對齊）
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+        // 1. 配置 OkHttp DataSource（支援 Google Drive v3 OAuth Bearer 自動注入與 401 續期，並保留 YouTube User-Agent）
+        val httpDataSourceFactory = OkHttpDataSource.Factory(app.authenticatedDriveOkHttpClient)
             .setUserAgent(com.overlord.omnistream.data.youtube.YouTubeAudioExtractor.DEFAULT_BROWSER_UA)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(15000)
 
         val upstreamFactory = DefaultDataSource.Factory(this, httpDataSourceFactory)
         val cacheDataSourceFactory = MediaCacheManager.createCacheDataSourceFactory(upstreamFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(this)
             .setDataSourceFactory(cacheDataSourceFactory)
 
-        // 2. 建立 ExoPlayer 實例並設置音訊屬性
-        exoPlayer = ExoPlayer.Builder(this)
+        // 2. 建立尾段無聲自動切歌處理器（取代舊版淡入淡出：維持 100% 原始音量，尾段已無聲音時直接切掉銜接下一首）
+        trailingSilenceAudioProcessor = TrailingSilenceAudioProcessor { detectedTrackId ->
+            serviceScope.launch(Dispatchers.Main) {
+                handleTrailingSilenceCut(detectedTrackId)
+            }
+        }
+
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioOutputPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
+                    .setAudioProcessors(arrayOf(trailingSilenceAudioProcessor))
+                    .build()
+            }
+        }
+
+        // 3. 建立 ExoPlayer 實例並設置音訊屬性
+        exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -178,8 +199,7 @@ class OmniMediaSessionService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true) // 耳機/藍芽斷開時原生自動暫停
             .setWakeMode(C.WAKE_MODE_NETWORK) // 鎖屏時保持網路與 CPU 運作
             .build()
-
-        crossfadeManager = CrossfadeManager(exoPlayer, serviceScope)
+        exoPlayer.volume = 1.0f
 
         // 3. 監聽播放進度以支援跨啟動斷點續播、已播過記錄、時長同步與關閉螢幕連續播放
         exoPlayer.addListener(object : Player.Listener {
@@ -192,7 +212,12 @@ class OmniMediaSessionService : MediaSessionService() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                crossfadeManager.onTrackTransition()
+                exoPlayer.volume = 1.0f
+                trailingSilenceAudioProcessor.onTrackChanged(
+                    trackId = mediaItem?.mediaId,
+                    durationMs = exoPlayer.duration,
+                    positionMs = exoPlayer.currentPosition
+                )
                 saveCurrentPlaybackProgress()
                 updateLocks()
                 if (mediaItem == null) return
@@ -265,21 +290,26 @@ class OmniMediaSessionService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
-                // 使用者手動 Seek 時，重設淡化狀態與音量避免卡死，並即時記下新時間軸
+                // 使用者手動 Seek 時，重設尾段無聲累計並即時記下新時間軸
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                    crossfadeManager.cancelFadeAndResetVolume(1.0f)
+                    trailingSilenceAudioProcessor.onSeek(newPosition.positionMs)
                     saveCurrentPlaybackProgress()
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                trailingSilenceAudioProcessor.updatePlaybackSnapshot(
+                    trackId = exoPlayer.currentMediaItem?.mediaId,
+                    positionMs = exoPlayer.currentPosition,
+                    durationMs = exoPlayer.duration,
+                    isPlaying = isPlaying
+                )
                 saveCurrentPlaybackProgress()
                 updateLocks()
                 if (isPlaying) {
                     startProgressTracker()
                     prefetchUpcomingYouTubeItems()
                 } else {
-                    crossfadeManager.cancelFadeAndResetVolume(1.0f)
                     progressTrackerJob?.cancel()
                 }
             }
@@ -294,6 +324,12 @@ class OmniMediaSessionService : MediaSessionService() {
                     val currentItem = exoPlayer.currentMediaItem
                     if (currentItem != null) {
                         val dur = exoPlayer.duration
+                        trailingSilenceAudioProcessor.updatePlaybackSnapshot(
+                            trackId = currentItem.mediaId,
+                            positionMs = exoPlayer.currentPosition,
+                            durationMs = dur,
+                            isPlaying = exoPlayer.isPlaying
+                        )
                         if (dur > 0L && dur != C.TIME_UNSET) {
                             serviceScope.launch(Dispatchers.IO) {
                                 app.repository.updateItemDuration(currentItem.mediaId, dur)
@@ -312,7 +348,7 @@ class OmniMediaSessionService : MediaSessionService() {
 
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.w("OmniSessionService", "Player error: ${error.errorCodeName}, attempting recovery or skip...", error)
-                crossfadeManager.cancelFadeAndResetVolume(1.0f)
+                exoPlayer.volume = 1.0f
                 val currentItem = exoPlayer.currentMediaItem ?: return
                 val currentId = currentItem.mediaId
 
@@ -420,17 +456,53 @@ class OmniMediaSessionService : MediaSessionService() {
         }
     }
 
+    /**
+     * 當尾段無聲偵測確認上一首已無聲音時，直接切掉尾段空白並以原始滿音量銜接下一首（無淡入淡出）
+     */
+    private fun handleTrailingSilenceCut(detectedTrackId: String?) {
+        if (!::exoPlayer.isInitialized || !exoPlayer.isPlaying) return
+        val activeItem = exoPlayer.currentMediaItem ?: return
+        if (activeItem.mediaId != detectedTrackId) return
+
+        when {
+            exoPlayer.repeatMode == Player.REPEAT_MODE_ONE -> {
+                android.util.Log.i("OmniSessionService", "Trailing silence detected on ${activeItem.mediaId}, looping directly from start")
+                trailingSilenceAudioProcessor.onTrackChanged(activeItem.mediaId, exoPlayer.duration, 0L)
+                exoPlayer.seekTo(0L)
+                exoPlayer.play()
+            }
+            exoPlayer.hasNextMediaItem() -> {
+                android.util.Log.i("OmniSessionService", "Trailing silence detected on ${activeItem.mediaId}, cutting directly to next track")
+                exoPlayer.volume = 1.0f
+                exoPlayer.seekToNextMediaItem()
+                exoPlayer.prepare()
+                exoPlayer.play()
+            }
+            else -> {
+                // 清單最後一首且未開啟循環，不做強制跳轉
+            }
+        }
+    }
+
     private fun startProgressTracker() {
         progressTrackerJob?.cancel()
         progressTrackerJob = serviceScope.launch {
             while (isActive) {
-                delay(500)
+                delay(250)
                 val currentItem = exoPlayer.currentMediaItem
                 if (currentItem != null && exoPlayer.isPlaying) {
                     val currentPos = exoPlayer.currentPosition
                     val dur = exoPlayer.duration
 
-                    // 1. SponsorBlock 自動跳過業配
+                    // 1. 同步即時播放位置給尾段無聲偵測器
+                    trailingSilenceAudioProcessor.updatePlaybackSnapshot(
+                        trackId = currentItem.mediaId,
+                        positionMs = currentPos,
+                        durationMs = dur,
+                        isPlaying = true
+                    )
+
+                    // 2. SponsorBlock 自動跳過業配
                     if (currentItem.mediaId.startsWith("yt_")) {
                         val vid = com.overlord.omnistream.data.youtube.YouTubeAudioExtractor.extractVideoId(currentItem.mediaId)
                         val skipTarget = (applicationContext as OmniStreamApp).sponsorBlockManager.checkSkipTarget(vid, currentPos)
@@ -439,9 +511,6 @@ class OmniMediaSessionService : MediaSessionService() {
                             exoPlayer.seekTo(skipTarget)
                         }
                     }
-
-                    // 2. DJ 級淡入淡出進度跟隨
-                    crossfadeManager.onPlaybackProgress(currentPos, dur)
                 }
 
                 val now = System.currentTimeMillis()

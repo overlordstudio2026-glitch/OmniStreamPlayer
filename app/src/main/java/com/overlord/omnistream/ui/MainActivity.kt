@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -28,6 +29,7 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.overlord.omnistream.OmniStreamApp
+import com.overlord.omnistream.data.gdrive.DriveAuthStartOutcome
 import com.overlord.omnistream.data.gdrive.DriveFolderSyncWorker
 import com.overlord.omnistream.data.local.entity.SubscriptionEntity
 import com.overlord.omnistream.core.model.MediaSourceType
@@ -98,8 +100,34 @@ class MainActivity : ComponentActivity() {
                 val playlist by repo.getPlaylistFlow(currentGroupId).collectAsState(initial = emptyList())
                 val subscriptions by app.database.subscriptionDao().getByTypeFlow("GDRIVE").collectAsState(initial = emptyList())
                 val ytSubscriptions by app.database.subscriptionDao().getByTypeFlow("YOUTUBE").collectAsState(initial = emptyList())
+                val driveAccountState by app.driveAuthManager.accountState.collectAsState()
                 val isPlaying by playbackController.isPlaying.collectAsState()
                 val currentItem by playbackController.currentMediaItem.collectAsState()
+
+                // Google Identity Services AuthorizationClient 授權視窗回傳攔截器
+                val driveAuthLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartIntentSenderForResult()
+                ) { activityResult ->
+                    lifecycleScope.launch {
+                        val outcome = app.driveAuthManager.handleAuthorizationResult(
+                            activity = this@MainActivity,
+                            resultCode = activityResult.resultCode,
+                            data = activityResult.data
+                        )
+                        when (outcome) {
+                            is DriveAuthStartOutcome.Authorized -> {
+                                val label = app.driveAuthManager.accountState.value.email
+                                    ?: app.driveAuthManager.accountState.value.displayName
+                                    ?: "Google 帳號"
+                                Toast.makeText(this@MainActivity, "✅ 已成功連結 $label，現在可直接瀏覽雲端資料夾！", Toast.LENGTH_LONG).show()
+                            }
+                            is DriveAuthStartOutcome.Failed -> {
+                                Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_LONG).show()
+                            }
+                            else -> {}
+                        }
+                    }
+                }
 
                 // 首次啟動自動確保預設群組存在，若當前資料庫無訂閱或無曲目則自動進行多軌防抹除復原
                 LaunchedEffect(Unit) {
@@ -399,52 +427,90 @@ class MainActivity : ComponentActivity() {
                                 groups = groups,
                                 currentGroupId = currentGroupId,
                                 isSyncing = isSyncingGDrive,
+                                driveAccountState = driveAccountState,
+                                onSignInGoogle = {
+                                    lifecycleScope.launch {
+                                        when (val outcome = app.driveAuthManager.requestAuthorization(this@MainActivity)) {
+                                            is DriveAuthStartOutcome.Authorized -> {
+                                                val label = app.driveAuthManager.accountState.value.email
+                                                    ?: app.driveAuthManager.accountState.value.displayName
+                                                    ?: "Google 帳號"
+                                                Toast.makeText(this@MainActivity, "✅ 已成功連結 $label，現在可直接瀏覽雲端資料夾！", Toast.LENGTH_LONG).show()
+                                            }
+                                            is DriveAuthStartOutcome.NeedsResolution -> {
+                                                val req = IntentSenderRequest.Builder(outcome.pendingIntent).build()
+                                                driveAuthLauncher.launch(req)
+                                            }
+                                            is DriveAuthStartOutcome.Failed -> {
+                                                Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    }
+                                },
+                                onSignOutGoogle = {
+                                    lifecycleScope.launch {
+                                        app.driveAuthManager.signOut(this@MainActivity)
+                                        Toast.makeText(this@MainActivity, "已登出 Google 帳號", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onBrowseDriveFolders = { mode, parentFolderId, query ->
+                                    repo.gdriveService.browseFolders(mode, parentFolderId, query)
+                                },
                                 onAddFolder = { folderInput, name, targetOption, customNewName ->
                                     lifecycleScope.launch(Dispatchers.IO) {
-                                        val cleanFolderId = com.overlord.omnistream.data.gdrive.GoogleDriveService.extractFolderId(folderInput)
-                                        val existing = app.database.subscriptionDao().getAll().firstOrNull { it.id == cleanFolderId }
-                                        var finalName = name.trim()
-                                        if (finalName.isBlank() || finalName == "雲端資料夾") {
-                                            val autoName = repo.gdriveService.fetchFolderName(cleanFolderId)
-                                            if (!autoName.isNullOrBlank()) {
-                                                finalName = autoName
-                                            } else {
-                                                finalName = "雲端資料夾"
+                                        isSyncingGDrive = true
+                                        try {
+                                            val cleanFolderId = com.overlord.omnistream.data.gdrive.GoogleDriveService.extractFolderId(folderInput)
+                                            val existing = app.database.subscriptionDao().getAll().firstOrNull { it.id == cleanFolderId }
+                                            var finalName = name.trim()
+                                            if (finalName.isBlank() || finalName == "雲端資料夾") {
+                                                val autoName = repo.gdriveService.fetchFolderName(cleanFolderId)
+                                                if (!autoName.isNullOrBlank()) {
+                                                    finalName = autoName
+                                                } else {
+                                                    finalName = "雲端資料夾"
+                                                }
                                             }
-                                        }
 
-                                        // 統一由 PlayerRepository 解析或建立目標 PlaylistGroupId
-                                        val targetGid = repo.resolveTargetPlaylistGroup(
-                                            targetOption = targetOption,
-                                            defaultName = finalName,
-                                            customNewName = customNewName
-                                        )
-                                        if (targetOption == "__AUTO__" || targetOption == "__CUSTOM__") {
-                                            currentGroupId = targetGid
-                                            prefs.edit().putString("last_group_id", targetGid).apply()
-                                        }
-
-                                        if (existing != null) {
-                                            repo.updateSubscriptionTargetGroup(cleanFolderId, targetGid)
-                                            val added = repo.syncAndMergeFolderItems(targetGid, cleanFolderId, existing.name)
                                             withContext(Dispatchers.Main) {
-                                                Toast.makeText(this@MainActivity, "此雲端資料夾已在監控中！已更新目標清單並增量同步（新增 $added 首）", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(this@MainActivity, "正在載入「$finalName」並掃描子資料夾音訊...", Toast.LENGTH_SHORT).show()
                                             }
-                                        } else {
-                                            repo.saveSubscription(
-                                                SubscriptionEntity(
-                                                    id = cleanFolderId,
-                                                    name = finalName,
-                                                    type = "GDRIVE",
-                                                    publicUrl = folderInput,
-                                                    targetPlaylistGroupId = targetGid
-                                                )
+
+                                            // 統一由 PlayerRepository 解析或建立目標 PlaylistGroupId
+                                            val targetGid = repo.resolveTargetPlaylistGroup(
+                                                targetOption = targetOption,
+                                                defaultName = finalName,
+                                                customNewName = customNewName
                                             )
-                                            val added = repo.syncAndMergeFolderItems(targetGid, cleanFolderId, finalName)
-                                            val targetGroupName = repo.groupDao.getAll().find { it.id == targetGid }?.name ?: "清單"
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(this@MainActivity, "已加入「$finalName」並存入「$targetGroupName」（新增 $added 首）！", Toast.LENGTH_LONG).show()
+                                            if (targetOption == "__AUTO__" || targetOption == "__CUSTOM__") {
+                                                currentGroupId = targetGid
+                                                prefs.edit().putString("last_group_id", targetGid).apply()
                                             }
+
+                                            if (existing != null) {
+                                                repo.updateSubscriptionTargetGroup(cleanFolderId, targetGid)
+                                                val added = repo.syncAndMergeFolderItems(targetGid, cleanFolderId, existing.name)
+                                                withContext(Dispatchers.Main) {
+                                                    Toast.makeText(this@MainActivity, "此雲端資料夾已在監控中！已更新目標清單並增量同步（新增 $added 首）", Toast.LENGTH_SHORT).show()
+                                                }
+                                            } else {
+                                                repo.saveSubscription(
+                                                    SubscriptionEntity(
+                                                        id = cleanFolderId,
+                                                        name = finalName,
+                                                        type = "GDRIVE",
+                                                        publicUrl = folderInput,
+                                                        targetPlaylistGroupId = targetGid
+                                                    )
+                                                )
+                                                val added = repo.syncAndMergeFolderItems(targetGid, cleanFolderId, finalName)
+                                                val targetGroupName = repo.groupDao.getAll().find { it.id == targetGid }?.name ?: "清單"
+                                                withContext(Dispatchers.Main) {
+                                                    Toast.makeText(this@MainActivity, "已加入「$finalName」並存入「$targetGroupName」（新增 $added 首）！", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        } finally {
+                                            isSyncingGDrive = false
                                         }
                                     }
                                 },

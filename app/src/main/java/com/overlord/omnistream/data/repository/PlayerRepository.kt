@@ -7,6 +7,7 @@ import com.overlord.omnistream.core.cache.ImageCacheManager
 import com.overlord.omnistream.core.cache.MediaCacheManager
 import com.overlord.omnistream.core.model.MediaSourceType
 import com.overlord.omnistream.core.model.PlaylistItem
+import com.overlord.omnistream.data.gdrive.GoogleDriveAuthManager
 import com.overlord.omnistream.data.gdrive.GoogleDriveService
 import com.overlord.omnistream.data.local.AppDatabase
 import com.overlord.omnistream.data.local.entity.PlaybackStateEntity
@@ -28,10 +29,17 @@ import java.io.File
 class PlayerRepository(
     private val context: Context,
     private val database: AppDatabase,
-    private val lyricsManager: LyricsManager? = null
+    private val lyricsManager: LyricsManager? = null,
+    private val driveAuthManager: GoogleDriveAuthManager? = null
 ) {
 
-    val gdriveService by lazy { GoogleDriveService() }
+    val gdriveService by lazy {
+        GoogleDriveService(
+            tokenProvider = driveAuthManager?.let { auth ->
+                { forceRefresh -> auth.getAccessToken(forceRefresh) }
+            }
+        )
+    }
     val ytRssParser by lazy { YouTubeRssParser() }
     val ytPlaylistParser by lazy { YouTubePlaylistParser() }
     val ytAudioExtractor by lazy { YouTubeAudioExtractor() }

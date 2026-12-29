@@ -26,6 +26,11 @@ class DriveFolderSyncWorker(
             return@withContext Result.success()
         }
 
+        // 若使用者已登入 Google 帳號，背景同步前先靜默確認/續期 Access Token（私人資料夾也能自動更新）
+        if (app.driveAuthManager.accountState.value.isSignedIn) {
+            runCatching { app.driveAuthManager.getAccessToken(forceRefresh = false) }
+        }
+
         var newItemsCount = 0
         for (sub in gdriveSubs) {
             val targetGroupId = sub.targetPlaylistGroupId.ifBlank { "default" }

@@ -118,7 +118,8 @@ fun PlayerScreen(
                 val durSec = if (durationMs > 0L) (durationMs / 1000L) else (dbItem?.durationMs ?: 0L) / 1000L
                 val t = title.ifEmpty { dbItem?.title ?: item.mediaMetadata.title?.toString() ?: "" }
                 val a = artist.ifEmpty { dbItem?.artist ?: item.mediaMetadata.artist?.toString() ?: "" }
-                val accessToken = app.repository.gdriveService.currentAccessToken
+                val accessToken = app.driveAuthManager.getAccessToken(forceRefresh = false)
+                    ?: app.repository.gdriveService.currentAccessToken
                 val fetched = app.lyricsManager.fetchLyrics(
                     cacheKey = targetId,
                     trackTitle = t,

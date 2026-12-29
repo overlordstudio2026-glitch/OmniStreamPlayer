@@ -51,7 +51,8 @@ class LyricsManager(
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
-        .build()
+        .build(),
+    private val tokenProvider: (suspend (forceRefresh: Boolean) -> String?)? = null
 ) {
 
     companion object {
@@ -208,7 +209,9 @@ class LyricsManager(
 
         // 1. 若有綁定專屬雲端或本機歌詞/字幕檔 (lyricsUri)，優先讀取並自動依格式解析
         if (!lyricsUri.isNullOrBlank()) {
-            val (rawText, errMsg) = readLyricsFromUriWithDiagnostics(lyricsUri, accessToken, context)
+            val resolvedToken = accessToken?.takeIf { it.isNotBlank() }
+                ?: runCatching { tokenProvider?.invoke(false) }.getOrNull()
+            val (rawText, errMsg) = readLyricsFromUriWithDiagnostics(lyricsUri, resolvedToken, context)
             if (!rawText.isNullOrBlank()) {
                 val parsed = parseAnyLyricsFormat(rawText, durationSec)
                 if (parsed.isNotEmpty()) {
@@ -345,7 +348,7 @@ class LyricsManager(
     /**
      * 從遠端或本機 URI 讀取字幕/歌詞，對 Google Drive 實施三軌自動備援並回傳明確診斷訊息
      */
-    internal fun readLyricsFromUriWithDiagnostics(
+    internal suspend fun readLyricsFromUriWithDiagnostics(
         uriStr: String,
         accessToken: String?,
         context: Context?
@@ -361,18 +364,24 @@ class LyricsManager(
                         ?: Regex("/document/d/([a-zA-Z0-9_-]{25,})").find(uriStr)
                     val fileId = gdriveIdMatch?.groupValues?.get(1)
                     if (!fileId.isNullOrBlank()) {
-                        // 備援 1: Google Drive v3 API alt=media
-                        val apiUrl = if (!accessToken.isNullOrBlank()) {
+                        val effectiveToken = accessToken?.takeIf { it.isNotBlank() }
+                            ?: runCatching { tokenProvider?.invoke(false) }.getOrNull()
+                        // 備援 1: Google Drive v3 API alt=media（若原本已是 alt=media 且帶 token 則不重複打同 URL）
+                        val apiUrl = if (!effectiveToken.isNullOrBlank()) {
                             "https://www.googleapis.com/drive/v3/files/$fileId?alt=media"
                         } else {
                             "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&key=${com.overlord.omnistream.data.gdrive.GoogleDriveService.PUBLIC_DRIVE_API_KEY}"
                         }
-                        val (apiText, apiErr) = fetchHttpTextWithStatus(apiUrl, accessToken)
+                        val (apiText, apiErr) = if (apiUrl != uriStr) {
+                            fetchHttpTextWithStatus(apiUrl, effectiveToken)
+                        } else {
+                            null to primaryErr
+                        }
                         if (!apiText.isNullOrBlank()) return apiText to null
 
-                        // 備援 2: Google Drive Usercontent 直接下載 endpoint + confirm=t
+                        // 備援 2: Google Drive Usercontent 直接下載 endpoint + confirm=t（僅適用於公開檔案）
                         val userContentUrl = "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
-                        val (ucText, _) = fetchHttpTextWithStatus(userContentUrl, accessToken)
+                        val (ucText, _) = fetchHttpTextWithStatus(userContentUrl, null)
                         if (!ucText.isNullOrBlank()) return ucText to null
 
                         return null to (apiErr ?: primaryErr ?: "雲端檔案無法下載")
@@ -401,37 +410,50 @@ class LyricsManager(
         }
     }
 
-    private fun fetchHttpTextWithStatus(url: String, accessToken: String?): Pair<String?, String?> {
-        return try {
-            val reqBuilder = Request.Builder()
-                .url(url)
-                .cacheControl(CacheControl.FORCE_NETWORK)
-                .addHeader("Cache-Control", "no-cache")
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            if (!accessToken.isNullOrBlank() && url.contains("googleapis.com")) {
-                reqBuilder.addHeader("Authorization", "Bearer $accessToken")
-            }
-            val resp = client.newCall(reqBuilder.build()).execute()
-            val code = resp.code
-            val bytes = resp.body?.bytes()
-            resp.close()
-
-            if (!resp.isSuccessful || bytes == null) {
-                return if (code == 403 || code == 401) {
-                    null to "雲端字幕權限不足 (HTTP $code)，請確認雲端資料夾設為「知道連結的人皆可檢視」"
-                } else {
-                    null to "雲端下載失敗 (HTTP $code)"
+    private suspend fun fetchHttpTextWithStatus(url: String, accessToken: String?): Pair<String?, String?> {
+        var activeToken = accessToken
+        for (attempt in 0..1) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
+                    .addHeader("Cache-Control", "no-cache")
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                val isDriveApi = com.overlord.omnistream.data.gdrive.GoogleDriveAuthManager.isGoogleDriveApiUrl(url)
+                if (!activeToken.isNullOrBlank() && isDriveApi) {
+                    reqBuilder.addHeader("Authorization", "Bearer $activeToken")
                 }
+                val resp = client.newCall(reqBuilder.build()).execute()
+                val code = resp.code
+                val bytes = resp.body?.bytes()
+                resp.close()
+
+                if (code == 401 && attempt == 0 && isDriveApi && tokenProvider != null) {
+                    val refreshed = runCatching { tokenProvider.invoke(true) }.getOrNull()
+                    if (!refreshed.isNullOrBlank()) {
+                        activeToken = refreshed
+                        continue
+                    }
+                }
+
+                if (!resp.isSuccessful || bytes == null) {
+                    return when (code) {
+                        401 -> null to "雲端授權已過期 (HTTP 401)，請至「Google 雲端」分頁重新登入帳號"
+                        403 -> null to "雲端字幕權限不足 (HTTP 403)，請確認已在「Google 雲端」登入帳號或開啟公開連結權限"
+                        else -> null to "雲端下載失敗 (HTTP $code)"
+                    }
+                }
+                val content = decodeBytesSmartly(bytes)
+                return if (content.contains("<!DOCTYPE html>", ignoreCase = true) || content.contains("<html", ignoreCase = true)) {
+                    null to "雲端回傳 HTML 驗證頁而非純字幕文字（請確認已登入 Google 帳號或檔案分享權限）"
+                } else {
+                    content to null
+                }
+            } catch (e: Exception) {
+                return null to "網路連線逾時或失敗：${e.message}"
             }
-            val content = decodeBytesSmartly(bytes)
-            if (content.contains("<!DOCTYPE html>", ignoreCase = true) || content.contains("<html", ignoreCase = true)) {
-                null to "雲端回傳 HTML 驗證頁而非純字幕文字（請確認檔案分享權限）"
-            } else {
-                content to null
-            }
-        } catch (e: Exception) {
-            null to "網路連線逾時或失敗：${e.message}"
         }
+        return null to "雲端字幕下載失敗"
     }
 
     /**

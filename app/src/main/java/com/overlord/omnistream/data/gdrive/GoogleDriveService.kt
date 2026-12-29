@@ -14,13 +14,54 @@ import java.util.regex.Pattern
 
 /**
  * Google 雲端硬碟服務：
- * 支援 OAuth2 Token 串流，以及免登入公開資料夾爬取與 HTTP 206 Range 直接串流
+ * 支援 OAuth2 Token 串流、帳號資料夾瀏覽（我的雲端硬碟 / 與我共用 / 搜尋），
+ * 以及免登入公開資料夾爬取與 HTTP 206 Range 直接串流備援
  */
-class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
+class GoogleDriveService(
+    private val client: OkHttpClient = OkHttpClient(),
+    private val tokenProvider: (suspend (forceRefresh: Boolean) -> String?)? = null
+) {
 
+    @Volatile
     var currentAccessToken: String? = null
     internal var baseDriveApiUrl: String = "https://www.googleapis.com/drive/v3/files"
     internal var basePublicFolderUrl: String = "https://drive.google.com/drive/folders"
+
+    enum class DriveBrowseMode {
+        MY_DRIVE,
+        SHARED_WITH_ME,
+        SEARCH
+    }
+
+    data class DriveFolderEntry(
+        val id: String,
+        val name: String,
+        val modifiedTime: String? = null,
+        val isShared: Boolean = false
+    )
+
+    data class DriveBrowseResult(
+        val folders: List<DriveFolderEntry>,
+        val audioFileCountInFolder: Int = 0,
+        val errorMessage: String? = null,
+        val requiresReauth: Boolean = false
+    )
+
+    private suspend fun resolveToken(forceRefresh: Boolean = false): String? {
+        val provider = tokenProvider
+        if (provider != null) {
+            val fresh = runCatching { provider(forceRefresh) }.getOrNull()
+            if (!fresh.isNullOrBlank()) {
+                currentAccessToken = fresh
+                return fresh
+            }
+            if (forceRefresh) {
+                currentAccessToken = null
+                return null
+            }
+        }
+        return currentAccessToken?.takeIf { it.isNotBlank() }
+    }
 
     companion object {
         internal const val PUBLIC_DRIVE_API_KEY = "AIzaSyAWGrfCCr7albM3lmCc937gx4uIphbpeKQ"
@@ -167,6 +208,13 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         }
 
         /**
+         * 跳脫 Google Drive v3 API 查詢字串中的反斜線與單引號
+         */
+        internal fun escapeDriveQueryLiteral(raw: String): String {
+            return raw.replace("\\", "\\\\").replace("'", "\\'")
+        }
+
+        /**
          * 從完整網址或純文字中精準提取 Google Drive Folder ID
          */
         fun extractFolderId(input: String): String {
@@ -211,7 +259,11 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
 
     private fun buildSidecarDownloadUrl(fileId: String, mimeType: String, token: String?): String {
         if (mimeType == GDOC_MIME) {
-            return "https://docs.google.com/document/d/$fileId/export?format=txt"
+            return if (token != null) {
+                "https://www.googleapis.com/drive/v3/files/$fileId/export?mimeType=text/plain"
+            } else {
+                "https://docs.google.com/document/d/$fileId/export?format=txt"
+            }
         }
         return if (token != null) {
             "https://www.googleapis.com/drive/v3/files/$fileId?alt=media"
@@ -221,34 +273,190 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
     }
 
     /**
+     * 瀏覽已登入 Google 帳號的雲端硬碟資料夾（支援我的雲端硬碟、與我共用、關鍵字搜尋與 HTTP 401 自動續期重試）
+     */
+    suspend fun browseFolders(
+        mode: DriveBrowseMode,
+        parentFolderId: String = "root",
+        searchQuery: String = ""
+    ): DriveBrowseResult = withContext(Dispatchers.IO) {
+        if (mode == DriveBrowseMode.SEARCH && searchQuery.trim().isBlank()) {
+            return@withContext DriveBrowseResult(folders = emptyList())
+        }
+
+        var token = resolveToken(forceRefresh = false)
+        if (token.isNullOrBlank()) {
+            return@withContext DriveBrowseResult(
+                folders = emptyList(),
+                errorMessage = "請先登入 Google 帳號後再瀏覽雲端資料夾",
+                requiresReauth = true
+            )
+        }
+
+        val safeParent = escapeDriveQueryLiteral(parentFolderId.ifBlank { "root" })
+        val query = when (mode) {
+            DriveBrowseMode.MY_DRIVE ->
+                "'$safeParent' in parents and trashed = false"
+            DriveBrowseMode.SHARED_WITH_ME ->
+                "sharedWithMe = true and mimeType = '$FOLDER_MIME' and trashed = false"
+            DriveBrowseMode.SEARCH -> {
+                val escapedKeyword = escapeDriveQueryLiteral(searchQuery.trim())
+                "mimeType = '$FOLDER_MIME' and trashed = false and name contains '$escapedKeyword'"
+            }
+        }
+
+        val folders = mutableListOf<DriveFolderEntry>()
+        val seenIds = mutableSetOf<String>()
+        var audioCount = 0
+        var pageToken: String? = null
+        var pageCount = 0
+        var retriedAuth = false
+
+        while (pageCount < 5) {
+            val urlBuilder = baseDriveApiUrl.toHttpUrlOrNull()?.newBuilder()
+                ?: return@withContext DriveBrowseResult(emptyList(), errorMessage = "無效的 Drive API 網址")
+            urlBuilder.addQueryParameter("q", query)
+            urlBuilder.addQueryParameter("pageSize", "200")
+            urlBuilder.addQueryParameter("fields", "nextPageToken,files(id,name,mimeType,modifiedTime)")
+            urlBuilder.addQueryParameter("orderBy", "folder,name asc")
+            urlBuilder.addQueryParameter("includeItemsFromAllDrives", "true")
+            urlBuilder.addQueryParameter("supportsAllDrives", "true")
+            if (pageToken != null) {
+                urlBuilder.addQueryParameter("pageToken", pageToken)
+            }
+
+            val req = Request.Builder()
+                .url(urlBuilder.build())
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .addHeader("Cache-Control", "no-cache")
+                .addHeader("Authorization", "Bearer $token")
+                .get()
+                .build()
+
+            try {
+                client.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    val body = resp.body?.string().orEmpty()
+
+                    if (code == 401 && !retriedAuth) {
+                        retriedAuth = true
+                        val refreshed = resolveToken(forceRefresh = true)
+                        if (!refreshed.isNullOrBlank()) {
+                            token = refreshed
+                            return@use
+                        }
+                        return@withContext DriveBrowseResult(
+                            folders = emptyList(),
+                            errorMessage = "Google 授權已過期，請重新登入 Google 帳號",
+                            requiresReauth = true
+                        )
+                    }
+
+                    if (!resp.isSuccessful) {
+                        val errMsg = when (code) {
+                            401 -> "Google 授權已過期，請重新登入 Google 帳號"
+                            403 -> "無法讀取雲端硬碟 (HTTP 403)：請確認 Google Cloud Console 已啟用 Google Drive API 並重新授權"
+                            else -> "讀取雲端資料夾失敗 (HTTP $code)"
+                        }
+                        return@withContext DriveBrowseResult(
+                            folders = emptyList(),
+                            errorMessage = errMsg,
+                            requiresReauth = (code == 401)
+                        )
+                    }
+
+                    val json = JSONObject(body)
+                    val files = json.optJSONArray("files")
+                    if (files != null) {
+                        for (i in 0 until files.length()) {
+                            val f = files.getJSONObject(i)
+                            val id = f.optString("id").trim()
+                            val name = f.optString("name").trim()
+                            val mime = f.optString("mimeType").trim()
+                            val modTime = f.optString("modifiedTime").trim().takeIf { it.isNotBlank() }
+                            if (id.isBlank() || name.isBlank()) continue
+
+                            if (mime == FOLDER_MIME) {
+                                if (seenIds.add(id)) {
+                                    folders.add(
+                                        DriveFolderEntry(
+                                            id = id,
+                                            name = name,
+                                            modifiedTime = modTime,
+                                            isShared = (mode == DriveBrowseMode.SHARED_WITH_ME)
+                                        )
+                                    )
+                                }
+                            } else if (mode == DriveBrowseMode.MY_DRIVE &&
+                                (mime.startsWith("audio/") || AUDIO_EXTENSIONS.any { name.endsWith(it, ignoreCase = true) })
+                            ) {
+                                audioCount++
+                            }
+                        }
+                    }
+
+                    pageCount++
+                    val next = json.optString("nextPageToken").takeIf { it.isNotBlank() }
+                    pageToken = next
+                    if (next == null) {
+                        folders.sortWith { a, b -> naturalCompare(a.name, b.name) }
+                        return@withContext DriveBrowseResult(
+                            folders = folders,
+                            audioFileCountInFolder = audioCount
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                return@withContext DriveBrowseResult(
+                    folders = emptyList(),
+                    errorMessage = "讀取雲端資料夾連線失敗：${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
+            }
+        }
+
+        folders.sortWith { a, b -> naturalCompare(a.name, b.name) }
+        DriveBrowseResult(folders = folders, audioFileCountInFolder = audioCount)
+    }
+
+    /**
      * 嘗試解析 Google Drive 資料夾的真實名稱
      */
     suspend fun fetchFolderName(folderIdOrUrl: String): String? = withContext(Dispatchers.IO) {
         val folderId = extractFolderId(folderIdOrUrl)
-        val token = currentAccessToken
+        var token = resolveToken(forceRefresh = false)
 
-        // 1. 嘗試 Drive v3 API
-        try {
-            val urlBuilder = "https://www.googleapis.com/drive/v3/files/$folderId".toHttpUrlOrNull()?.newBuilder()
-            if (urlBuilder != null) {
-                urlBuilder.addQueryParameter("fields", "name")
-                if (token == null) {
-                    urlBuilder.addQueryParameter("key", PUBLIC_DRIVE_API_KEY)
+        // 1. 嘗試 Drive v3 API（含 401 自動續期重試一次）
+        for (attempt in 0..1) {
+            try {
+                val baseFilesUrl = baseDriveApiUrl.trimEnd('/')
+                val urlBuilder = "$baseFilesUrl/$folderId".toHttpUrlOrNull()?.newBuilder()
+                if (urlBuilder != null) {
+                    urlBuilder.addQueryParameter("fields", "name")
+                    urlBuilder.addQueryParameter("supportsAllDrives", "true")
+                    if (token == null) {
+                        urlBuilder.addQueryParameter("key", PUBLIC_DRIVE_API_KEY)
+                    }
+                    val reqBuilder = Request.Builder().url(urlBuilder.build())
+                    if (token != null) {
+                        reqBuilder.addHeader("Authorization", "Bearer $token")
+                    }
+                    client.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.code == 401 && attempt == 0 && token != null) {
+                            token = resolveToken(forceRefresh = true)
+                            if (token != null) return@use
+                        }
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string().orEmpty()
+                            val json = JSONObject(body)
+                            val name = json.optString("name").trim()
+                            if (name.isNotBlank()) return@withContext name
+                        }
+                    }
                 }
-                val reqBuilder = Request.Builder().url(urlBuilder.build())
-                if (token != null) {
-                    reqBuilder.addHeader("Authorization", "Bearer $token")
-                }
-                val resp = client.newCall(reqBuilder.build()).execute()
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string().orEmpty()
-                    val json = JSONObject(body)
-                    val name = json.optString("name").trim()
-                    if (name.isNotBlank()) return@withContext name
-                }
+            } catch (_: Exception) {
+                // API 獲取失敗，嘗試 HTML
             }
-        } catch (e: Exception) {
-            // API 獲取失敗，嘗試 HTML
+            if (attempt == 0 && token == null) break
         }
 
         // 2. 嘗試公開網頁解析
@@ -314,7 +522,7 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         folderName: String
     ): FolderFetchResult = withContext(Dispatchers.IO) {
         val rootFolderId = extractFolderId(folderIdOrUrl)
-        val token = currentAccessToken
+        val token = resolveToken(forceRefresh = false)
 
         val queue = ArrayDeque<Pair<SubfolderEntry, Int>>()
         queue.add(SubfolderEntry(rootFolderId, folderName) to 0)
@@ -377,12 +585,13 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         )
     }
 
-    private fun scanSingleFolder(
+    private suspend fun scanSingleFolder(
         folderId: String,
         artistLabel: String,
         token: String?
     ): SingleFolderScanResult {
-        val apiScan = fetchSingleViaDriveV3Api(folderId, artistLabel, token)
+        val effectiveToken = token ?: resolveToken(forceRefresh = false)
+        val apiScan = fetchSingleViaDriveV3Api(folderId, artistLabel, effectiveToken)
         if (apiScan.isAuthoritative) {
             attachMatchingSidecars(apiScan.audioItems, apiScan.lyricFiles, apiScan.imageFiles)
             return apiScan
@@ -449,7 +658,7 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         return json.optString("nextPageToken").takeIf { it.isNotBlank() }
     }
 
-    private fun fetchSingleViaDriveV3Api(
+    private suspend fun fetchSingleViaDriveV3Api(
         folderId: String,
         folderName: String,
         token: String?,
@@ -462,9 +671,14 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
         var pageToken: String? = null
         var gotValidPage = false
         var hadError = false
-        val query = "'$folderId' in parents and trashed = false"
+        var activeToken = token
+        var retriedAuth = false
+        var retryCurrentPage: Boolean
+        val safeFolderId = escapeDriveQueryLiteral(folderId)
+        val query = "'$safeFolderId' in parents and trashed = false"
 
         do {
+            retryCurrentPage = false
             val httpUrlBuilder = baseDriveApiUrl.toHttpUrlOrNull()?.newBuilder()
             if (httpUrlBuilder == null) {
                 hadError = true
@@ -475,8 +689,11 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
             httpUrlBuilder.addQueryParameter("fields", "nextPageToken,files(id,name,mimeType,size)")
             httpUrlBuilder.addQueryParameter("orderBy", "name asc")
 
-            if (token == null) {
+            if (activeToken == null) {
                 httpUrlBuilder.addQueryParameter("key", apiKey)
+            } else {
+                httpUrlBuilder.addQueryParameter("includeItemsFromAllDrives", "true")
+                httpUrlBuilder.addQueryParameter("supportsAllDrives", "true")
             }
             if (pageToken != null) {
                 httpUrlBuilder.addQueryParameter("pageToken", pageToken)
@@ -486,30 +703,43 @@ class GoogleDriveService(private val client: OkHttpClient = OkHttpClient()) {
                 .url(httpUrlBuilder.build())
                 .cacheControl(CacheControl.FORCE_NETWORK)
                 .addHeader("Cache-Control", "no-cache")
-            if (token != null) {
-                reqBuilder.addHeader("Authorization", "Bearer $token")
+            if (activeToken != null) {
+                reqBuilder.addHeader("Authorization", "Bearer $activeToken")
             }
 
             try {
-                val response = client.newCall(reqBuilder.build()).execute()
-                val body = response.body?.string() ?: ""
-                if (!response.isSuccessful) {
-                    hadError = true
-                    break
+                client.newCall(reqBuilder.build()).execute().use { response ->
+                    val body = response.body?.string() ?: ""
+                    if (response.code == 401 && activeToken != null && !retriedAuth) {
+                        retriedAuth = true
+                        val refreshed = resolveToken(forceRefresh = true)
+                        if (!refreshed.isNullOrBlank()) {
+                            activeToken = refreshed
+                            retryCurrentPage = true
+                            return@use
+                        }
+                        hadError = true
+                        return@use
+                    }
+                    if (!response.isSuccessful) {
+                        hadError = true
+                        return@use
+                    }
+                    val parsedJson = JSONObject(body)
+                    if (!parsedJson.has("files")) {
+                        hadError = true
+                        return@use
+                    }
+                    gotValidPage = true
+                    pageToken = parseDriveV3ResponseJson(body, folderId, folderName, activeToken, result, lyricFiles, imageFiles, subfolders)
                 }
-                val parsedJson = JSONObject(body)
-                if (!parsedJson.has("files")) {
-                    hadError = true
-                    break
-                }
-                gotValidPage = true
-                pageToken = parseDriveV3ResponseJson(body, folderId, folderName, token, result, lyricFiles, imageFiles, subfolders)
             } catch (e: Exception) {
                 e.printStackTrace()
                 hadError = true
                 break
             }
-        } while (pageToken != null)
+            if (hadError) break
+        } while (retryCurrentPage || pageToken != null)
 
         result.sortWith { a, b -> naturalCompare(a.title, b.title) }
         return SingleFolderScanResult(
