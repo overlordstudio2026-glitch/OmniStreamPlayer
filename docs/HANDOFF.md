@@ -1,6 +1,6 @@
 # OmniStreamPlayer 交接與現況（HANDOFF）
 
-> 最後更新：2026-12-29（會議 `播放器app開發_20261229_1120`）
+> 最後更新：2026-12-31（會議 `播放器app開發_20261229_1120`）
 > 長期架構、檔案分工與開發規矩請見 [AGENTS.md](../AGENTS.md)。
 
 ---
@@ -43,20 +43,20 @@
 
 ---
 
-## 已實測（自動化）與未實測（實機）
+## 已實測與未實測
 
+- **已實機驗證（2026-12-31 Bryant 手機實測通過）**：
+  1. Google 帳號登入授權（`Overlord-OS` 建立獨立 `OmniStreamPlayer Android` OAuth 用戶端、啟用 Google Drive API 並加入 `drive.readonly` 後，實機登入成功）。
+  2. 移除淡入淡出改為尾段無聲自動切歌（實機確認效果可行）。
 - **已自動化驗證（CI Run `52443407140`，2026-12-29）**：
   - 全套 8 個 JVM 測試類別共 **48 項測試全數通過（0 失敗、0 略過）**，其中新增 `DriveAuthAndSilenceCutTest` **11 項全數通過**（覆蓋 Drive 瀏覽分頁／搜尋跳脫／401 自動續期／Bearer 限域防外洩、尾段無聲偵測雙段門檻／中段停頓不誤切／前奏不誤切／Float 與 16-bit ByteBuffer 零修改）。
-- **未實測（需 Bryant 實機安裝驗證）**：
-  1. 於 Google Cloud Console（`Overlord-OS` 專案）建立獨立 Android OAuth 2.0 用戶端（套件 `com.overlord.omnistream.v3`、SHA-1 `F8:53:60:72:9F:D6:66:00:46:12:A1:52:CE:D4:BA:A5:D0:80:F9:C8`、確認啟用 Google Drive API）後，實機點擊「登入 Google 帳號」完成授權。
-  2. 於內建瀏覽器實測「我的雲端硬碟」逐層瀏覽、「與我共用」與「搜尋資料夾」，直接加入私人資料夾並確認音訊／歌詞／封面播放正常。
-  3. 實機播放多首含尾段空白的歌曲，確認已無淡入淡出、且上一首無聲後俐落切接下一首、歌曲中段停頓不會誤切。
-  4. 連同前版待測項：YouTube 播放（NewPipeExtractor v0.27.1）、跨清單斷點續播與雲端同步清舊檔。
+- **未實測／持續觀察（待後續實機回報）**：
+  1. 內建瀏覽器多層「我的雲端硬碟」、「與我共用」與「搜尋資料夾」加入私人資料夾後的長期背景 4 小時自動同步與 1 小時後 Token 靜默續期。
+  2. 連同前版待測項：YouTube 播放（NewPipeExtractor v0.27.1）、跨清單斷點續播與雲端同步清舊檔。
 
 ---
 
 ## 已知限制與待辦
 
-- **Google Cloud OAuth 前置條件**：在 `Overlord-OS` 專案完成建立 Android 用戶端並啟用 Google Drive API 前，實機點擊登入會收到 Google 錯誤 `10`（App 已內建清楚繁中提示）。
-- **未驗證 App 警告**：`drive.readonly` 屬受限範圍，未上架 Play 商店驗證前首次授權會顯示 Google「未驗證的應用程式」警告，點「進階 → 前往」即可。
-- **公司文件待補登記**：Bryant 建立完成該 Android OAuth 用戶端後，可回填名稱至 `D_SYS/Google-Cloud/ACCOUNTS-AND-AUTH.md` §3（只記名稱與用途，不記機密）。
+- **未驗證 App 警告與 100 人上限**：`drive.readonly` 屬受限範圍，在 `Overlord-OS` 未送 Google 正式審查前，新使用者首次授權會看到「未驗證的應用程式」警告（點「進階 → 前往」即可），且累計上限 100 位使用者；未來若要公開上架，需另建專屬 GCP 專案＋正式 release 簽章送審。
+- **公司文件已補登記**：`OmniStreamPlayer Android` 用戶端已於 2026-12-31 登記至 `D_SYS/Google-Cloud/ACCOUNTS-AND-AUTH.md` §2/§3（只記名稱、用途與公鑰指紋，不記機密）。
